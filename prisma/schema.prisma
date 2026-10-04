@@ -1759,6 +1759,8 @@ model email_verification_tokens {
   created_at    DateTime  @default(now()) @db.Timestamp(6)
   updated_at    DateTime  @default(now()) @updatedAt @db.Timestamp(6)
 
+  email_deliveries email_deliveries[]
+
   @@index([email])
   @@index([token])
   @@index([staff_id])
@@ -1853,5 +1855,40 @@ model user_sessions {
   @@index([token_family_id])
   @@index([refresh_token_hash])
   @@index([restaurant_id])
+}
+
+// ==========================================
+// EMAIL DELIVERY (Task 05 Commit 2)
+// ==========================================
+
+enum EmailDeliveryStatus {
+  PENDING
+  PROCESSING
+  SENT
+  DEAD_LETTER
+  SKIPPED
+}
+
+model email_deliveries {
+  id                       String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  restaurant_id            String?             @db.Uuid
+  email_verification_token_id String?          @db.Uuid
+  template                 String              @db.VarChar(100)
+  status                   EmailDeliveryStatus @default(PENDING)
+  attempt_count            Int                 @default(0)
+  available_at             DateTime            @default(now()) @db.Timestamp(6)
+  provider_message_id      String?             @db.VarChar(255)
+  last_error               String?             @db.Text
+  lock_owner               String?             @db.VarChar(255)
+  lock_expires_at           DateTime?           @db.Timestamp(6)
+  processed_at             DateTime?           @db.Timestamp(6)
+  created_at               DateTime            @default(now()) @db.Timestamp(6)
+  updated_at               DateTime            @default(now()) @updatedAt @db.Timestamp(6)
+
+  email_verification_tokens email_verification_tokens? @relation(fields: [email_verification_token_id], references: [id], onDelete: SetNull)
+
+  @@index([status, available_at])
+  @@index([restaurant_id])
+  @@index([email_verification_token_id])
 }
 

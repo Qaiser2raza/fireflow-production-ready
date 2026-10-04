@@ -64,6 +64,27 @@ const envSchema = z.object({
   // ERROR TRACKING (Sentry - Optional)
   // ==========================================
   SENTRY_DSN: z.string().optional(),
+
+  // ==========================================
+  // EMAIL DELIVERY (Task 05 Commit 2)
+  // ==========================================
+  EMAIL_PROVIDER: z.enum(['smtp', 'capture']).optional(),
+  SMTP_HOST: z.string().optional(),
+  SMTP_PORT: z.string().regex(/^\d+$/).optional(),
+  SMTP_SECURE: z.enum(['true', 'false']).optional(),
+  SMTP_USER: z.string().optional(),
+  SMTP_PASSWORD: z.string().optional(),
+  SMTP_FROM: z.string().optional(),
+  SMTP_FROM_NAME: z.string().optional(),
+  // Required in production: the public base URL used for rendering
+  // verification links. Must NOT silently fall back to localhost.
+  PUBLIC_API_URL: z.string().url('PUBLIC_API_URL must be a valid URL').optional(),
+  // Delivery timing (seconds)
+  EMAIL_MAX_ATTEMPTS: z.string().regex(/^\d+$/, 'EMAIL_MAX_ATTEMPTS must be a number').default('5'),
+  EMAIL_INITIAL_BACKOFF_SEC: z.string().regex(/^\d+$/, 'EMAIL_INITIAL_BACKOFF_SEC must be a number').default('30'),
+  EMAIL_MAX_BACKOFF_SEC: z.string().regex(/^\d+$/, 'EMAIL_MAX_BACKOFF_SEC must be a number').default('3600'),
+  // HMAC key for recipient_hash in audit logs (server-side only, never logged)
+  AUDIT_HMAC_KEY: z.string().optional(),
 });
 
 export type EnvConfig = z.infer<typeof envSchema>;
@@ -112,6 +133,35 @@ export function validateEnv(): EnvConfig {
     const finalConfig = { ...parsed };
     if (!finalConfig.JWT_SECRET && finalConfig.FIREFLOW_JWT_SECRET) {
       finalConfig.JWT_SECRET = finalConfig.FIREFLOW_JWT_SECRET;
+    }
+
+    // --- Email delivery provider validation (Task 05 Commit 2) ---
+    // EMAIL_PROVIDER is optional. In dev/test it defaults to 'capture'.
+    // In production, unset provider or 'capture' must fail startup.
+    const isProd = finalConfig.NODE_ENV === 'production';
+    if (!finalConfig.EMAIL_PROVIDER) {
+      finalConfig.EMAIL_PROVIDER = isProd ? undefined : 'capture';
+    }
+    if (isProd) {
+      if (finalConfig.EMAIL_PROVIDER !== 'smtp') {
+        throw new Error(
+          'EMAIL_PROVIDER must be "smtp" in production. Capture adapter is dev/test only.'
+        );
+      }
+       if (!finalConfig.SMTP_HOST || !finalConfig.SMTP_FROM || !finalConfig.PUBLIC_API_URL) {
+         throw new Error(
+           'SMTP_HOST, SMTP_FROM, and PUBLIC_API_URL are required when EMAIL_PROVIDER=smtp in production.'
+         );
+       }
+       // PUBLIC_API_URL must not be localhost in production.
+       if (finalConfig.PUBLIC_API_URL.includes('localhost') || finalConfig.PUBLIC_API_URL.includes('127.0.0.1')) {
+         throw new Error(
+           'PUBLIC_API_URL must not be localhost or 127.0.0.1 in production.'
+         );
+       }
+     }
+    if (finalConfig.EMAIL_PROVIDER === 'smtp' && !finalConfig.SMTP_HOST) {
+      throw new Error('SMTP_HOST is required when EMAIL_PROVIDER=smtp');
     }
 
     return finalConfig as EnvConfig;
@@ -167,3 +217,40 @@ export const getRateLimitConfig = () => ({
   windowMs: parseInt(config.RATE_LIMIT_WINDOW, 10),
   max: parseInt(config.RATE_LIMIT_MAX, 10)
 });
+
+// ── Email delivery config (Task 05 Commit 2) ────────────────────────
+
+export const getEmailProvider = (): 'smtp' | 'capture' | undefined => {
+  return config.EMAIL_PROVIDER;
+};
+
+export const getEmailTimingConfig = () => ({
+  maxAttempts: parseInt(config.EMAIL_MAX_ATTEMPTS, 10),
+  initialBackoffSec: parseInt(config.EMAIL_INITIAL_BACKOFF_SEC, 10),
+  maxBackoffSec: parseInt(config.EMAIL_MAX_BACKOFF_SEC, 10),
+});
+
+export const getSmtpConfig = () => ({
+  host: config.SMTP_HOST || '',
+  port: config.SMTP_PORT ? parseInt(config.SMTP_PORT, 10) : undefined,
+  secure: config.SMTP_SECURE === 'true',
+  user: config.SMTP_USER,
+  password: config.SMTP_PASSWORD,
+  from: config.SMTP_FROM || '',
+  fromName: config.SMTP_FROM_NAME || undefined,
+  timeout: 30000, // 30s default
+});
+
+export const getPublicApiUrl = (): string => {
+  if (!config.PUBLIC_API_URL) {
+    throw new Error('PUBLIC_API_URL is not configured');
+  }
+  return config.PUBLIC_API_URL.replace(/\/$/, '');
+};
+
+export const getAuditHmacKey = (): string => {
+  if (!config.AUDIT_HMAC_KEY) {
+    throw new Error('AUDIT_HMAC_KEY is not configured');
+  }
+  return config.AUDIT_HMAC_KEY;
+};

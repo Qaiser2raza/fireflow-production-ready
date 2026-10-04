@@ -528,7 +528,17 @@ function prodAbsenceTests(): void {
 async function productionLockoutTest(): Promise<void> {
   console.log('\n--- 14. Production route lockout (behavioral) ---');
 
-  const env = { ...process.env, NODE_ENV: 'production', FIREFLOW_PLATFORM_JWT_SECRET: 'test-key-not-for-production-use-only-32chars!' };
+  const env = {
+    ...process.env,
+    NODE_ENV: 'production',
+    FIREFLOW_PLATFORM_JWT_SECRET: 'test-key-not-for-production-use-only-32chars!',
+    EMAIL_PROVIDER: 'smtp',
+    SMTP_HOST: 'localhost',
+    SMTP_PORT: '587',
+    SMTP_FROM: 'no-reply@example.com',
+    PUBLIC_API_URL: 'https://example.com',
+    AUDIT_HMAC_KEY: 'test-audit-key-not-for-production-use-only-32+chars',
+  };
   const child = spawn(process.execPath, ['--import', 'tsx', 'src/api/server.ts'], {
     env,
     stdio: ['pipe', 'pipe', 'pipe'],
