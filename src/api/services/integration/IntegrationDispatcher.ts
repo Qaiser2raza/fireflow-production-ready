@@ -52,6 +52,18 @@ export class IntegrationDispatcher {
       if (unprocessed.length === 0) return;
 
       for (const outboxRow of unprocessed) {
+        // Task 04-3: a BLOCKED tenant's integration events are SKIPPED, never failed.
+        // An integration row is a business fact owed to an external system, so it
+        // must stay deliverable once the tenant is restored. Leaving
+        // `processed_at` null keeps it in the queue.
+        const tenant = await prisma.restaurants.findUnique({
+          where: { id: outboxRow.restaurant_id },
+          select: { is_active: true },
+        });
+        if (!tenant || !tenant.is_active) {
+          console.warn(`[IntegrationDispatcher] Skipping outbox ${outboxRow.id}: tenant blocked or missing`);
+          continue;
+        }
         await this.dispatchOutboxEvent(outboxRow);
       }
     } catch (error: any) {

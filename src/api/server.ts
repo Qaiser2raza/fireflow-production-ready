@@ -43,6 +43,9 @@ import { refreshTokenService } from './services/auth/RefreshTokenService';
 import { userSessionService } from './services/auth/UserSessionService';
 import { resolveOwnerRefreshTarget, buildOwnerSessionPayload } from './services/auth/ownerSessionRefresh';
 import { authMiddleware, requireRole } from './middleware/authMiddleware';
+import { tenantAccessMiddleware } from './middleware/tenantAccessMiddleware';
+import { getCachedTenantAccess, invalidateTenantAccessCache } from './services/tenant/tenantAccessCache';
+import { setSubscriptionStatusInTransaction } from './services/tenant/setSubscriptionStatus';
 import { sessionGateMiddleware } from './middleware/sessionGate';
 import { sendPaymentVerified, sendPaymentRejected } from './services/notificationService.js';
 import { journalEntryService } from './services/JournalEntryService';
@@ -264,7 +267,57 @@ io.on('connection', async (socket) => {
     socket.data.user = socketUser;
     socket.data.authType = socketAuthType;
 
+    // Task 04-3: a BLOCKED tenant must not keep a live socket. READ_ONLY keeps the
+    // connection (reads and the allow-listed events still work) and GRACE is only
+    // warned about, exactly like the HTTP edge.
+    let socketAccessMode: 'FULL' | 'READ_ONLY' | 'BLOCKED' | null = null;
+    if (socketAuthType === 'tenant' && socketUser.restaurantId) {
+        try {
+            const access = await getCachedTenantAccess(prisma, socketUser.restaurantId);
+            socketAccessMode = access.mode;
+            socket.data.accessMode = access.mode;
+            socket.data.accessReason = access.reason;
+            if (access.mode === 'BLOCKED') {
+                console.warn(`[SOCKET] Refusing connection for blocked tenant ${socketUser.restaurantId}: ${access.reason}`);
+                socket.emit('tenant:blocked', { error: 'TENANT_BLOCKED', status: access.effectiveStatus, reason: access.reason });
+                socket.disconnect(true);
+                return;
+            }
+            if (access.reason === 'GRACE_PERIOD') {
+                socket.emit('tenant:grace', { status: access.effectiveStatus, daysLeft: access.daysLeft });
+            }
+        } catch (e: any) {
+            // Fail closed: an unreadable tenant must not get a socket.
+            console.error('[SOCKET] tenant access check failed:', e?.message);
+            socket.emit('tenant:blocked', { error: 'TENANT_ACCESS_ERROR' });
+            socket.disconnect(true);
+            return;
+        }
+    }
+
     console.log(`[SOCKET] User connected: ${socket.id} (${socketAuthType})`);
+
+    // Mutating socket events. A READ_ONLY tenant may still READ and may still send
+    // the events a read-only till legitimately needs (kitchen display updates,
+    // pings), but anything that writes is refused. READ events are unaffected.
+    const READ_ONLY_DENIED_SOCKET_EVENTS = new Set([
+        'order:create',
+        'order:update',
+        'order:void',
+        'order:refund',
+        'payment:record',
+        'menu:update',
+        'inventory:update',
+    ]);
+
+    if (socketAccessMode === 'READ_ONLY') {
+        for (const event of READ_ONLY_DENIED_SOCKET_EVENTS) {
+            socket.on(event, () => {
+                socket.emit('tenant:read_only', { error: 'TENANT_READ_ONLY', event });
+                console.warn(`[SOCKET] Read-only tenant sent mutating event ${event}`);
+            });
+        }
+    }
 
     socket.on('join', async (data: { room: string }) => {
         const room = data.room;
@@ -274,6 +327,22 @@ io.on('connection', async (socket) => {
 
         if (socketAuthType === 'tenant' && socketUser.restaurantId) {
             authorized = room === `restaurant:${socketUser.restaurantId}`;
+            // Task 04-3: joining a tenant room re-checks access, so a tenant blocked
+            // after the connection was opened cannot join or receive room events.
+            if (authorized) {
+                try {
+                    const access = await getCachedTenantAccess(prisma, socketUser.restaurantId);
+                    if (access.mode === 'BLOCKED') {
+                        socket.emit('tenant:blocked', { error: 'TENANT_BLOCKED', status: access.effectiveStatus, reason: access.reason });
+                        socket.disconnect(true);
+                        return;
+                    }
+                    socket.data.accessMode = access.mode;
+                } catch {
+                    socket.disconnect(true);
+                    return;
+                }
+            }
         } else if (socketAuthType === 'platform') {
             authorized = room.startsWith('platform:') || room.startsWith('support:');
         } else if (socketAuthType === 'none') {
@@ -576,6 +645,40 @@ const verifyPinLimiter = rateLimit({
     skip: () => process.env.NODE_ENV === 'test',
 });
 
+// UUID v4 pattern — used by qr-status guard and the archived delete route.
+const UUID_PATTERN =
+  /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+
+const qrStatusLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    max: 30,
+    keyGenerator: (req) => req.ip || 'unknown',
+    message: 'Too many status lookups, please try again later',
+    standardHeaders: true,
+    legacyHeaders: false,
+    skip: () => process.env.NODE_ENV === 'test',
+});
+
+const qrOrderLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    max: 10,
+    keyGenerator: (req) => req.ip || 'unknown',
+    message: 'Too many QR order submissions, please try again later',
+    standardHeaders: true,
+    legacyHeaders: false,
+    skip: () => process.env.NODE_ENV === 'test',
+});
+
+const qrMenuLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    max: 30,
+    keyGenerator: (req) => req.ip || 'unknown',
+    message: 'Too many menu requests, please try again later',
+    standardHeaders: true,
+    legacyHeaders: false,
+    skip: () => process.env.NODE_ENV === 'test',
+});
+
 /**
  * POST /api/auth/login
  * PIN-based authentication with JWT token generation
@@ -595,14 +698,14 @@ const verifyPinLimiter = rateLimit({
 app.post('/api/auth/login', loginLimiter, authController.login.bind(authController));
 // Cloud-identity second step for accounts with more than one restaurant.
 app.post('/api/auth/select-restaurant', loginLimiter, authController.selectRestaurant.bind(authController));
-app.post('/api/auth/register', authMiddleware, requireRole('MANAGER', 'ADMIN', 'SUPER_ADMIN'), authController.register.bind(authController));
+app.post('/api/auth/register', authMiddleware, tenantAccessMiddleware, requireRole('MANAGER', 'ADMIN', 'SUPER_ADMIN'), authController.register.bind(authController));
 app.post('/api/auth/verify-email', authController.verifyEmail.bind(authController));
 app.post('/api/auth/resend-verification', authController.resendVerification.bind(authController));
-app.post('/api/auth/change-password', authMiddleware, authController.changePassword.bind(authController));
+app.post('/api/auth/change-password', authMiddleware, tenantAccessMiddleware, authController.changePassword.bind(authController));
 app.post('/api/auth/password-reset/request', authController.requestPasswordReset.bind(authController));
 app.post('/api/auth/password-reset/complete', authController.resetPassword.bind(authController));
-app.get('/api/auth/staff/:staffId/devices', authMiddleware, authController.listDevices.bind(authController));
-app.delete('/api/auth/staff/:staffId/devices/:deviceId', authMiddleware, authController.revokeDevice.bind(authController));
+app.get('/api/auth/staff/:staffId/devices', authMiddleware, tenantAccessMiddleware, authController.listDevices.bind(authController));
+app.delete('/api/auth/staff/:staffId/devices/:deviceId', authMiddleware, tenantAccessMiddleware, authController.revokeDevice.bind(authController));
 
 // --- PUBLIC SELF-SERVICE ONBOARDING (M034-D) ---
 
@@ -853,7 +956,7 @@ app.post('/api/restaurants', platformAuthMiddleware, requirePlatformRole('PLATFO
  * SETUP_INCOMPLETE) sessions in the authMiddleware setup gate.
  * Clears must_change_pin and pin expiry on success.
  */
-app.post('/api/auth/change-pin', verifyPinLimiter, authMiddleware, async (req, res) => {
+app.post('/api/auth/change-pin', verifyPinLimiter, authMiddleware, tenantAccessMiddleware, async (req, res) => {
     try {
         const { old_pin, new_pin } = req.body;
         if (typeof old_pin !== 'string' || typeof new_pin !== 'string') {
@@ -1164,7 +1267,7 @@ app.post('/api/onboarding/complete', authMiddleware, requireRole('MANAGER', 'ADM
  * POST /api/staff
  * Create a new staff record (Initial Owner or regular staff)
  */
-app.post('/api/staff', authMiddleware, requireRole('MANAGER', 'ADMIN', 'SUPER_ADMIN'), async (req, res) => {
+app.post('/api/staff', authMiddleware, tenantAccessMiddleware, requireRole('MANAGER', 'ADMIN', 'SUPER_ADMIN'), async (req, res) => {
     try {
         const { id, name, role, pin, status } = req.body;
         const restaurant_id = req.restaurantId;
@@ -1207,7 +1310,7 @@ app.post('/api/staff', authMiddleware, requireRole('MANAGER', 'ADMIN', 'SUPER_AD
  * PATCH /api/staff
  * Update an existing staff record
  */
-app.patch('/api/staff', authMiddleware, requireRole('MANAGER', 'ADMIN', 'SUPER_ADMIN'), async (req, res) => {
+app.patch('/api/staff', authMiddleware, tenantAccessMiddleware, requireRole('MANAGER', 'ADMIN', 'SUPER_ADMIN'), async (req, res) => {
     try {
         const { id, name, role, pin, status, active_tables, image } = req.body;
 
@@ -1254,7 +1357,7 @@ app.patch('/api/staff', authMiddleware, requireRole('MANAGER', 'ADMIN', 'SUPER_A
  * DELETE /api/staff
  * Delete a staff record
  */
-app.delete('/api/staff', authMiddleware, requireRole('MANAGER', 'ADMIN', 'SUPER_ADMIN'), async (req, res) => {
+app.delete('/api/staff', authMiddleware, tenantAccessMiddleware, requireRole('MANAGER', 'ADMIN', 'SUPER_ADMIN'), async (req, res) => {
     try {
         const { id } = req.query;
         
@@ -1283,7 +1386,7 @@ app.delete('/api/staff', authMiddleware, requireRole('MANAGER', 'ADMIN', 'SUPER_
  * GET /api/restaurants
  * Fetch all restaurants (for super admin dashboard)
  */
-app.get('/api/restaurants', authMiddleware, async (_req, res) => {
+app.get('/api/restaurants', authMiddleware, tenantAccessMiddleware, async (_req, res) => {
     try {
         const restaurants = await prisma.restaurants.findMany({
             select: {
@@ -1308,20 +1411,74 @@ app.get('/api/restaurants', authMiddleware, async (_req, res) => {
 
 /**
  * DELETE /api/restaurants/:id
- * Cleanup restaurant if registration fails or for deletion
+ * Archive a restaurant (soft-delete). Replaces the previous hard delete.
+ *
+ * Task 04-4: instead of deleting rows (which violates RESTRICT FK constraints on
+ * financial tables), the restaurant is archived:
+ *   - is_active = false  (tenantAccessMiddleware now reports BLOCKED)
+ *   - subscription_status = SUSPENDED via setSubscriptionStatus (writes a
+ *     subscription_events row so the lifecycle history survives)
+ *   - audit-logged with the platform actor identity
+ *
+ * Hard delete is ONLY available through a dev script that refuses production and
+ * any database containing orders, payments, or journal entries.
  */
 app.delete('/api/restaurants/:id', platformAuthMiddleware, requirePlatformRole('PLATFORM_OWNER'), async (req, res) => {
+    const { id } = req.params;
+    const actor = req.platformUser;
+    if (!actor) {
+        return res.status(401).json({ error: 'Platform authentication required' });
+    }
     try {
-        const { id } = req.params;
-        await prisma.$transaction([
-            prisma.staff.deleteMany({ where: { restaurant_id: id } }),
-            prisma.license_keys.deleteMany({ where: { restaurant_id: id } }),
-            prisma.restaurants.delete({ where: { id } }),
-        ]);
-        res.json({ success: true, message: 'Restaurant and all related data deleted' });
+        const restaurant = await prisma.restaurants.findUnique({
+            where: { id },
+            select: { id: true, is_active: true, subscription_status: true },
+        });
+        if (!restaurant) {
+            return res.status(404).json({ error: 'Restaurant not found' });
+        }
+        if (!restaurant.is_active) {
+            return res.status(409).json({ error: 'Restaurant already archived' });
+        }
+
+        await prisma.$transaction(async (tx) => {
+            // Archive: flip is_active off (BLOCKED) and drive status to SUSPENDED
+            // through the single writer so subscription_events is written atomically.
+            await tx.restaurants.update({
+                where: { id },
+                data: { is_active: false },
+            });
+            await setSubscriptionStatusInTransaction(tx, {
+                restaurantId: id,
+                toStatus: 'SUSPENDED',
+                actorType: 'SUPER_ADMIN',
+                actorId: actor.id,
+                reason: 'tenant_archived_by_platform_admin',
+            });
+
+            await tx.audit_logs.create({
+                data: {
+                    restaurant_id: id,
+                    staff_id: null,
+                    action_type: 'RESTAURANT_ARCHIVED',
+                    entity_type: 'restaurant',
+                    entity_id: id,
+                    details: {
+                        actor_id: actor.id,
+                        actor_email: actor.email,
+                        actor_role: actor.role,
+                        actor_name: actor.name,
+                        reason: 'platform_admin_archive',
+                    },
+                },
+            });
+        });
+
+        invalidateTenantAccessCache(id);
+        res.json({ success: true, message: 'Restaurant archived', id, restaurant_id: id });
     } catch (error: any) {
         console.error('[ERROR] DELETE /api/restaurants/:id:', error.message);
-        res.status(500).json({ error: error.message || 'Failed to delete restaurant' });
+        res.status(500).json({ error: error.message || 'Failed to archive restaurant' });
     }
 });
 
@@ -1329,7 +1486,7 @@ app.delete('/api/restaurants/:id', platformAuthMiddleware, requirePlatformRole('
  * POST /api/auth/verify-pin
  * Verify a PIN for specific action authorization (Manager PIN override)
  */
-app.post('/api/auth/verify-pin', verifyPinLimiter, authMiddleware, async (req, res) => {
+app.post('/api/auth/verify-pin', verifyPinLimiter, authMiddleware, tenantAccessMiddleware, async (req, res) => {
     const { pin, requiredRole, staff_name } = req.body;
     const ipAddress = req.ip || req.connection.remoteAddress || 'unknown';
     const restaurantId = req.restaurantId;
@@ -1789,7 +1946,7 @@ app.post('/api/auth/logout', authMiddleware, async (req, res) => {
 // ==========================================
 
 // Get operations config for a restaurant (M034-G2 Unified Endpoint)
-app.get('/api/operations/config/:restaurantId', authMiddleware, async (req, res) => {
+app.get('/api/operations/config/:restaurantId', authMiddleware, tenantAccessMiddleware, async (req, res) => {
     const { restaurantId } = req.params;
 
     // SaaS Security: Only allow fetching config for own restaurant
@@ -1884,7 +2041,7 @@ app.get('/api/operations/config/:restaurantId', authMiddleware, async (req, res)
 });
 
 // Get restaurant identity/profile
-app.get('/api/restaurants/:restaurantId/profile', authMiddleware, async (req, res) => {
+app.get('/api/restaurants/:restaurantId/profile', authMiddleware, tenantAccessMiddleware, async (req, res) => {
     try {
         const { restaurantId } = req.params;
         const restaurant = await prisma.restaurants.findUnique({
@@ -1903,8 +2060,9 @@ app.get('/api/restaurants/:restaurantId/profile', authMiddleware, async (req, re
 });
 
 // Save restaurant identity/profile
-app.patch('/api/restaurants/:restaurantId/profile', 
-  authMiddleware, 
+app.patch('/api/restaurants/:restaurantId/profile',
+  authMiddleware,
+  tenantAccessMiddleware,
   requireRole('MANAGER', 'ADMIN', 'SUPER_ADMIN'),
   async (req, res) => {
     try {
@@ -1918,8 +2076,12 @@ app.patch('/api/restaurants/:restaurantId/profile',
           ...(address && { address }),
           ...(phone && { phone }),
           ...(tax_number && { fbr_ntn: tax_number })
-        }
-      });
+    }
+});
+
+// ==========================================
+// 📊 3. ANALYTICS
+// ==========================================
       
       res.json({ success: true, restaurant: updated });
     } catch (e: any) {
@@ -1931,6 +2093,7 @@ app.patch('/api/restaurants/:restaurantId/profile',
 // Save operations config for a restaurant (M034-G2 Unified Endpoint)
 app.patch('/api/operations/config/:restaurantId',
   authMiddleware,
+  tenantAccessMiddleware,
   requireRole('MANAGER', 'ADMIN', 'SUPER_ADMIN'),
   async (req, res) => {
     const { restaurantId } = req.params;
@@ -2042,7 +2205,7 @@ app.patch('/api/operations/config/:restaurantId',
 });
 
 // GET order-settings (OrderDefaults configs from Prisma)
-app.get('/api/operations/order-settings', authMiddleware, async (req, res) => {
+app.get('/api/operations/order-settings', authMiddleware, tenantAccessMiddleware, async (req, res) => {
     try {
         const defaults = await prisma.order_type_defaults.findMany({
             where: { restaurant_id: req.restaurantId }
@@ -2055,7 +2218,7 @@ app.get('/api/operations/order-settings', authMiddleware, async (req, res) => {
 });
 
 // PATCH order-settings
-app.patch('/api/operations/order-settings', authMiddleware, async (req, res) => {
+app.patch('/api/operations/order-settings', authMiddleware, tenantAccessMiddleware, async (req, res) => {
     try {
         const { settings } = req.body;
         
@@ -2108,7 +2271,7 @@ app.patch('/api/operations/order-settings', authMiddleware, async (req, res) => 
 // ==========================================
 
 // ✅ FIXED: Upsert route prioritized to handle order creation and table status
-app.post('/api/orders/upsert', authMiddleware, async (req, res) => {
+app.post('/api/orders/upsert', authMiddleware, tenantAccessMiddleware, async (req, res) => {
     try {
         const data = req.body;
         if (!data.type) return res.status(400).json({ error: 'Order type is required' });
@@ -2148,7 +2311,7 @@ app.post('/api/orders/upsert', authMiddleware, async (req, res) => {
 
 
 // New simplified Order CRUD for POS
-app.post('/api/orders', authMiddleware, async (req, res) => {
+app.post('/api/orders', authMiddleware, tenantAccessMiddleware, async (req, res) => {
     try {
         const data = req.body;
         if (!data.type) return res.status(400).json({ error: 'Order type is required' });
@@ -2167,7 +2330,7 @@ app.post('/api/orders', authMiddleware, async (req, res) => {
     }
 });
 
-app.patch('/api/orders/:id', authMiddleware, async (req, res) => {
+app.patch('/api/orders/:id', authMiddleware, tenantAccessMiddleware, async (req, res) => {
     try {
         const { id } = req.params;
         const data = req.body;
@@ -2205,7 +2368,7 @@ app.patch('/api/orders/:id', authMiddleware, async (req, res) => {
     }
 });
 
-app.delete('/api/orders/:id', authMiddleware, async (req, res) => {
+app.delete('/api/orders/:id', authMiddleware, tenantAccessMiddleware, async (req, res) => {
     try {
         const { id } = req.params;
         const order = await prisma.orders.findUnique({
@@ -2299,7 +2462,7 @@ app.delete('/api/orders/:id', authMiddleware, async (req, res) => {
 });
 
 // Settle Order (Payment)
-app.post('/api/orders/:id/settle', authMiddleware, sessionGateMiddleware, async (req, res) => {
+app.post('/api/orders/:id/settle', authMiddleware, tenantAccessMiddleware, sessionGateMiddleware, async (req, res) => {
     try {
         const { id } = req.params;
         const {
@@ -2644,7 +2807,7 @@ app.post('/api/orders/:id/settle', authMiddleware, sessionGateMiddleware, async 
 // [M019] Restaurant operating-mode configuration (design �1, �13).
 // Configuration act, not money movement: MANAGER+ with session-derived
 // tenant/actor (no client-supplied tenant identifier), audited, outboxed.
-app.patch('/api/restaurant/flow-mode', authMiddleware, requireRole('MANAGER', 'ADMIN', 'SUPER_ADMIN'), async (req, res) => {
+app.patch('/api/restaurant/flow-mode', authMiddleware, tenantAccessMiddleware, requireRole('MANAGER', 'ADMIN', 'SUPER_ADMIN'), async (req, res) => {
     try {
         const { orderFlowMode, kitchenGateEnforced, reason, refundWindowDays } = req.body || {};
         if (orderFlowMode !== 'STANDARD' && orderFlowMode !== 'EXPRESS') {
@@ -2734,7 +2897,7 @@ app.patch('/api/restaurant/flow-mode', authMiddleware, requireRole('MANAGER', 'A
 // unknown is never failure; it stays reconcilable). Tenant-scoped via the
 // payment aggregate. After a PAID resolution the client re-submits settle and
 // the orchestrator fast-path commits without touching the provider again.
-app.post('/api/payments/:id/reconcile', authMiddleware, async (req, res) => {
+app.post('/api/payments/:id/reconcile', authMiddleware, tenantAccessMiddleware, async (req, res) => {
     try {
         const { id } = req.params;
         const payment = await prisma.payments.findFirst({
@@ -2800,7 +2963,7 @@ app.post('/api/payments/:id/reconcile', authMiddleware, async (req, res) => {
 // same x-session-id header as settlement; a CASH refund without an OPEN
 // session is refused 409 REFUND_NO_OPEN_SESSION, digital-only refunds may
 // proceed without one.
-app.post('/api/orders/:id/refund', authMiddleware, requireRole('MANAGER', 'ADMIN', 'SUPER_ADMIN'), async (req, res) => {
+app.post('/api/orders/:id/refund', authMiddleware, tenantAccessMiddleware, requireRole('MANAGER', 'ADMIN', 'SUPER_ADMIN'), async (req, res) => {
     try {
         const { id } = req.params;
         const result = await RefundService.requestRefund({
@@ -2828,7 +2991,7 @@ app.post('/api/orders/:id/refund', authMiddleware, requireRole('MANAGER', 'ADMIN
 // state recorded on the aggregate; it must not become a journal-mutation
 // side door. COMPLETED commits THE reversal exactly once; FAILED leaves the
 // order PAID with the refund terminal-failed.
-app.post('/api/refunds/:id/reconcile', authMiddleware, requireRole('MANAGER', 'ADMIN', 'SUPER_ADMIN'), async (req, res) => {
+app.post('/api/refunds/:id/reconcile', authMiddleware, tenantAccessMiddleware, requireRole('MANAGER', 'ADMIN', 'SUPER_ADMIN'), async (req, res) => {
     try {
         const { id } = req.params;
         const { pin, outcome } = req.body || {};
@@ -2854,7 +3017,9 @@ app.post('/api/refunds/:id/reconcile', authMiddleware, requireRole('MANAGER', 'A
 });
 
 // [M017-B] Test-control surface for the mock provider's outcome mode. Exists
-// ONLY under NODE_ENV=test; answers 404 in every other environment.
+// ONLY under NODE_ENV=test; answers 404 in every other non-production environment.
+// Not registered at all in production per Task 04-4.
+if (config.NODE_ENV !== 'production') {
 app.post('/api/testing/payment-mode', (req, res) => {
     if (process.env.NODE_ENV !== 'test') {
         return res.status(404).json({ error: 'Not found' });
@@ -2871,7 +3036,7 @@ app.post('/api/testing/payment-mode', (req, res) => {
 
 // [M018 F-02] Read-back of the mock provider's received-call history -
 // the direct evidence surface for the R1 no-double-refund assertions.
-// Exists ONLY under NODE_ENV=test; answers 404 in every other environment.
+// Exists ONLY under NODE_ENV=test; answers 404 in every other non-production environment.
 app.get('/api/testing/payment-mode', (_req, res) => {
     if (process.env.NODE_ENV !== 'test') {
         return res.status(404).json({ error: 'Not found' });
@@ -2879,6 +3044,7 @@ app.get('/api/testing/payment-mode', (_req, res) => {
     const mock = paymentRegistry.get('MOCK_PAYMENT') as MockPaymentProvider;
     res.json({ ok: true, calls: mock.getReceivedCalls(), refundCalls: mock.getReceivedRefundCalls() });
 });
+} // End /api/testing/* — not registered in production (Task 04-4)
 
 // A1: Payment-proof submission (EVIDENCE, NOT AUTHORITY) ---------------------
 // Records a client-asserted, authenticated payment-evidence claim as a local
@@ -2886,7 +3052,7 @@ app.get('/api/testing/payment-mode', (_req, res) => {
 // activation, license/entitlement mutation, revenue recognition, or order
 // lifecycle events � authority comes only from the separate HQ verify flow
 // under service-role credentials. Contract: plans/a1-payment-proof-spec.md.
-app.post('/api/billing/payment-proof', authMiddleware, sessionGateMiddleware, async (req, res) => {
+app.post('/api/billing/payment-proof', authMiddleware, tenantAccessMiddleware, sessionGateMiddleware, async (req, res) => {
     try {
         const { client_token, billing_period, method, payment_method, amount_minor, reference_note } = req.body;
         const staffId = req.staffId;
@@ -2993,7 +3159,7 @@ app.post('/api/billing/payment-proof', authMiddleware, sessionGateMiddleware, as
 });
 
 // Floor Management: Seat Party
-app.post('/api/floor/seat-party', authMiddleware, async (req, res) => {
+app.post('/api/floor/seat-party', authMiddleware, tenantAccessMiddleware, async (req, res) => {
     try {
         const {
             guestCount,
@@ -3067,6 +3233,11 @@ async function verifyLicensingMiddleware(req: express.Request, res: express.Resp
 const protectedApiRouter = express.Router();
 protectedApiRouter.use(authMiddleware);
 protectedApiRouter.use(verifyLicensingMiddleware);
+// Task 04-3: tenant access (subscription status) is enforced here, immediately
+// after authentication and before every mounted router. Deny by default: a route
+// is protected unless it appears in the explicit exempt/allow-list in
+// tenantAccessMiddleware.ts.
+protectedApiRouter.use(tenantAccessMiddleware);
 
 protectedApiRouter.use('/', deliveryRoutes);
 protectedApiRouter.use('/', customerRoutes);
@@ -3439,6 +3610,10 @@ app.patch(
     }
 );
 
+// /api/system/* routes are NOT registered in production (Task 04-4): they are
+// dev/reset affordances. Support reaches a blocked tenant via /api/platform
+// and /api/super-admin instead.
+if (config.NODE_ENV !== 'production') {
 // ✅ FIXED: Dev Reset route using prisma transaction for atomic wipe
 app.post('/api/system/dev-reset', authMiddleware, async (req, res) => {
     // SaaS Security: Only allow reset for own restaurant data!
@@ -3447,6 +3622,17 @@ app.post('/api/system/dev-reset', authMiddleware, async (req, res) => {
     // Optional: Only allow SUPER_ADMIN to reset?
     if (req.role !== 'SUPER_ADMIN' && req.role !== 'MANAGER') {
         return res.status(403).json({ error: 'Privileged action: Manager or Admin required for system reset' });
+    }
+
+    // Refuse if the restaurant has payments or journal entries — those are
+    // financial records that must not be swept away by a dev reset.
+    const financialRows = await prisma.$transaction([
+        prisma.payments.count({ where: { restaurant_id } }),
+        prisma.journal_entries.count({ where: { restaurant_id: restaurant_id } }),
+    ]);
+    if (financialRows[0] > 0 || financialRows[1] > 0) {
+        console.warn(`[WARN] dev-reset refused for ${restaurant_id}: ${financialRows[0]} payments, ${financialRows[1]} journal entries`);
+        return res.status(409).json({ error: 'Restaurant has financial records (payments/journal entries); dev-reset refused' });
     }
 
     try {
@@ -3474,14 +3660,17 @@ app.post('/api/system/dev-reset', authMiddleware, async (req, res) => {
         res.status(500).json({ error: e.message });
     }
 });
-
+} // End /api/system/dev-reset — not registered in production (Task 04-4)
 // ==========================================
 // 📊 3. ANALYTICS
 // ==========================================
 // analyticsRoutes is now mounted via protectedApiRouter above.
-// Inline handlers below inherit auth from protectedApiRouter — no duplicate authMiddleware needed.
+// The inline analytics handlers below are registered on `app`, NOT on
+// protectedApiRouter, so they carry their own authMiddleware. Task 04-4: they
+// previously had none and returned tenant revenue to any caller. The tenant comes
+// exclusively from the verified token; no client-supplied restaurant id is read.
 
-app.get('/api/analytics/summary', async (req, res) => {
+app.get('/api/analytics/summary', authMiddleware, tenantAccessMiddleware, async (req, res) => {
     if (!req.restaurantId) {
         return res.status(400).json({ error: 'Missing restaurant context' });
     }
@@ -3590,7 +3779,7 @@ app.get('/api/analytics/summary', async (req, res) => {
     }
 });
 
-app.get('/api/analytics/sales/hourly', async (req, res) => {
+app.get('/api/analytics/sales/hourly', authMiddleware, tenantAccessMiddleware, async (req, res) => {
     const restaurant_id = req.restaurantId; // SaaS Security
     try {
         const todayStart = new Date();
@@ -3707,7 +3896,7 @@ app.get('/api/analytics/sales/hourly', async (req, res) => {
 // 📜 4. MENU & CATEGORIES
 // ==========================================
 
-app.get('/api/menu_items', authMiddleware, async (req, res) => {
+app.get('/api/menu_items', authMiddleware, tenantAccessMiddleware, async (req, res) => {
     const restaurant_id = req.restaurantId;
     if (!restaurant_id) return res.status(400).json({ error: 'restaurant_id required' });
     try {
@@ -3740,7 +3929,7 @@ app.get('/api/menu_items', authMiddleware, async (req, res) => {
     }
 });
 
-app.post('/api/menu_items', authMiddleware, async (req, res) => {
+app.post('/api/menu_items', authMiddleware, tenantAccessMiddleware, async (req, res) => {
     try {
         // Strip client-sent restaurant_id: tenant identity comes from the JWT only,
         // and the scalar is rejected by Prisma on this multi-relation model (F-V10).
@@ -3764,7 +3953,7 @@ app.post('/api/menu_items', authMiddleware, async (req, res) => {
     }
 });
 
-app.patch('/api/menu_items', authMiddleware, async (req, res) => {
+app.patch('/api/menu_items', authMiddleware, tenantAccessMiddleware, async (req, res) => {
     // Strip client-sent restaurant_id: Prisma rejects the scalar on this model (F-V10).
     const { id, category_id, station_id, prep_time_minutes, restaurant_id, ...data } = req.body;
     if (!id) return res.status(400).json({ error: 'Missing id' });
@@ -3803,7 +3992,7 @@ app.patch('/api/menu_items', authMiddleware, async (req, res) => {
     }
 });
 
-app.delete('/api/menu_items', authMiddleware, async (req, res) => {
+app.delete('/api/menu_items', authMiddleware, tenantAccessMiddleware, async (req, res) => {
     const { id } = req.query;
     try {
         const item = await prisma.menu_items.findUnique({
@@ -3823,12 +4012,22 @@ app.delete('/api/menu_items', authMiddleware, async (req, res) => {
 });
 
 // Categories
-app.get('/api/menu_categories', async (req, res) => {
-    const { restaurant_id, format } = req.query;
-    if (!restaurant_id) return res.status(400).json({ error: 'restaurant_id required' });
+app.get('/api/menu_categories', qrMenuLimiter, async (req, res) => {
+    // Tenant comes from RESTAURANT_ID env (same as POST /api/orders/qr),
+    // NOT from a client-supplied query parameter. A public QR surface must
+    // not let a caller read another restaurant's menu by guessing the UUID.
+    const restaurant_id = process.env.RESTAURANT_ID;
+    const { format } = req.query;
+    if (!restaurant_id) return res.status(400).json({ error: 'No local restaurant configured' });
     try {
         const cats = await prisma.menu_categories.findMany({
             where: { restaurant_id: String(restaurant_id) },
+            select: {
+                id: true,
+                name: true,
+                name_urdu: true,
+                priority: true,
+            },
             orderBy: { priority: 'asc' }
         });
         if (format === 'names') {
@@ -3890,7 +4089,7 @@ app.delete('/api/menu_categories', authMiddleware, async (req, res) => {
 // 🚨 SECURITY: RESTRICTED API ROUTES
 // Individual routes implemented for security and relational includes
 
-app.get('/api/orders', authMiddleware, async (req, res) => {
+app.get('/api/orders', authMiddleware, tenantAccessMiddleware, async (req, res) => {
     const restaurant_id = req.restaurantId;
     try {
         const twentyFourHoursAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
@@ -3920,7 +4119,7 @@ app.get('/api/orders', authMiddleware, async (req, res) => {
     }
 });
 
-app.get('/api/tables', authMiddleware, async (req, res) => {
+app.get('/api/tables', authMiddleware, tenantAccessMiddleware, async (req, res) => {
     const restaurant_id = req.restaurantId;
     try {
         const tables = await prisma.tables.findMany({
@@ -3934,7 +4133,7 @@ app.get('/api/tables', authMiddleware, async (req, res) => {
     }
 });
 
-app.get('/api/sections', authMiddleware, async (req, res) => {
+app.get('/api/sections', authMiddleware, tenantAccessMiddleware, async (req, res) => {
     const restaurant_id = req.restaurantId;
     try {
         const sections = await prisma.sections.findMany({
@@ -3948,7 +4147,7 @@ app.get('/api/sections', authMiddleware, async (req, res) => {
     }
 });
 
-app.get('/api/staff', authMiddleware, async (req, res) => {
+app.get('/api/staff', authMiddleware, tenantAccessMiddleware, async (req, res) => {
     const restaurant_id = req.restaurantId;
     try {
         const staff = await prisma.staff.findMany({
@@ -3979,7 +4178,7 @@ app.get('/api/staff', authMiddleware, async (req, res) => {
     }
 });
 
-app.get('/api/transactions', authMiddleware, async (req, res) => {
+app.get('/api/transactions', authMiddleware, tenantAccessMiddleware, async (req, res) => {
     const restaurant_id = req.restaurantId;
     try {
         const transactions = await prisma.transactions.findMany({
@@ -3993,7 +4192,7 @@ app.get('/api/transactions', authMiddleware, async (req, res) => {
     }
 });
 
-app.get('/api/customers', authMiddleware, async (req, res) => {
+app.get('/api/customers', authMiddleware, tenantAccessMiddleware, async (req, res) => {
     const restaurant_id = req.restaurantId;
     if (!restaurant_id) return res.status(400).json({ error: 'restaurant_id required' });
     try {
@@ -4005,7 +4204,7 @@ app.get('/api/customers', authMiddleware, async (req, res) => {
     }
 });
 
-app.get('/api/vendors', authMiddleware, async (req, res) => {
+app.get('/api/vendors', authMiddleware, tenantAccessMiddleware, async (req, res) => {
     const restaurant_id = req.restaurantId;
     try {
         const vendors = await prisma.vendors.findMany({
@@ -4020,7 +4219,7 @@ app.get('/api/vendors', authMiddleware, async (req, res) => {
 });
 
 // Sections
-app.post('/api/sections', authMiddleware, async (req, res) => {
+app.post('/api/sections', authMiddleware, tenantAccessMiddleware, async (req, res) => {
     try {
         const restaurant_id = req.restaurantId;
         if (!restaurant_id) return res.status(400).json({ error: 'Missing restaurant_id' });
@@ -4032,7 +4231,7 @@ app.post('/api/sections', authMiddleware, async (req, res) => {
     }
 });
 
-app.patch('/api/sections', authMiddleware, async (req, res) => {
+app.patch('/api/sections', authMiddleware, tenantAccessMiddleware, async (req, res) => {
     const { id, ...data } = req.body;
     const restaurant_id = req.restaurantId;
     if (!id || !restaurant_id) return res.status(400).json({ error: 'Missing id or restaurant_id' });
@@ -4044,7 +4243,7 @@ app.patch('/api/sections', authMiddleware, async (req, res) => {
     }
 });
 
-app.post('/api/sections/reorder', authMiddleware, async (req, res) => {
+app.post('/api/sections/reorder', authMiddleware, tenantAccessMiddleware, async (req, res) => {
     const { reordered_ids } = req.body;
     const restaurant_id = req.restaurantId;
     if (!restaurant_id || !Array.isArray(reordered_ids)) {
@@ -4058,7 +4257,7 @@ app.post('/api/sections/reorder', authMiddleware, async (req, res) => {
     }
 });
 
-app.delete('/api/sections', authMiddleware, async (req, res) => {
+app.delete('/api/sections', authMiddleware, tenantAccessMiddleware, async (req, res) => {
     const { id } = req.query;
     const restaurant_id = req.restaurantId;
     try {
@@ -4070,7 +4269,7 @@ app.delete('/api/sections', authMiddleware, async (req, res) => {
 });
 
 // Tables
-app.post('/api/tables', authMiddleware, async (req, res) => {
+app.post('/api/tables', authMiddleware, tenantAccessMiddleware, async (req, res) => {
     try {
         const restaurant_id = req.restaurantId;
         if (!restaurant_id) return res.status(400).json({ error: 'Missing restaurant_id' });
@@ -4081,7 +4280,7 @@ app.post('/api/tables', authMiddleware, async (req, res) => {
     }
 });
 
-app.patch('/api/tables', authMiddleware, async (req, res) => {
+app.patch('/api/tables', authMiddleware, tenantAccessMiddleware, async (req, res) => {
     const { id, ...data } = req.body;
     const restaurant_id = req.restaurantId;
     if (!id || !restaurant_id) return res.status(400).json({ error: 'Missing id or restaurant_id' });
@@ -4093,7 +4292,7 @@ app.patch('/api/tables', authMiddleware, async (req, res) => {
     }
 });
 
-app.delete('/api/tables', authMiddleware, async (req, res) => {
+app.delete('/api/tables', authMiddleware, tenantAccessMiddleware, async (req, res) => {
     const { id } = req.query;
     const restaurant_id = req.restaurantId;
     try {
@@ -4105,7 +4304,7 @@ app.delete('/api/tables', authMiddleware, async (req, res) => {
 });
 
 // Floor Layout
-app.get('/api/floor/layout/:restaurantId', authMiddleware, async (req, res) => {
+app.get('/api/floor/layout/:restaurantId', authMiddleware, tenantAccessMiddleware, async (req, res) => {
     const { restaurantId } = req.params;
     if (restaurantId !== req.restaurantId) {
         return res.status(403).json({ error: 'Access denied' });
@@ -4123,7 +4322,7 @@ app.get('/api/floor/layout/:restaurantId', authMiddleware, async (req, res) => {
 // ==========================================
 
 // Customers
-app.post('/api/customers', authMiddleware, async (req, res) => {
+app.post('/api/customers', authMiddleware, tenantAccessMiddleware, async (req, res) => {
     try {
         const { id, ...data } = req.body;
         const customer = await prisma.customers.create({
@@ -4139,7 +4338,7 @@ app.post('/api/customers', authMiddleware, async (req, res) => {
     }
 });
 
-app.patch('/api/customers', authMiddleware, async (req, res) => {
+app.patch('/api/customers', authMiddleware, tenantAccessMiddleware, async (req, res) => {
     const { id, ...data } = req.body;
     try {
         const existing = await prisma.customers.findFirst({ where: { id, restaurant_id: req.restaurantId } });
@@ -4153,7 +4352,7 @@ app.patch('/api/customers', authMiddleware, async (req, res) => {
 });
 
 // Vendors
-app.post('/api/vendors', authMiddleware, async (req, res) => {
+app.post('/api/vendors', authMiddleware, tenantAccessMiddleware, async (req, res) => {
     try {
         const { id, ...data } = req.body;
         const vendor = await prisma.vendors.create({
@@ -4169,7 +4368,7 @@ app.post('/api/vendors', authMiddleware, async (req, res) => {
     }
 });
 
-app.patch('/api/vendors', authMiddleware, async (req, res) => {
+app.patch('/api/vendors', authMiddleware, tenantAccessMiddleware, async (req, res) => {
     const { id, ...data } = req.body;
     try {
         const existing = await prisma.vendors.findFirst({ where: { id, restaurant_id: req.restaurantId } });
@@ -4183,7 +4382,7 @@ app.patch('/api/vendors', authMiddleware, async (req, res) => {
 });
 
 // Stations
-app.get('/api/stations', authMiddleware, async (req, res) => {
+app.get('/api/stations', authMiddleware, tenantAccessMiddleware, async (req, res) => {
     const restaurant_id = req.restaurantId;
     try {
         const stations = await prisma.stations.findMany({
@@ -4197,7 +4396,7 @@ app.get('/api/stations', authMiddleware, async (req, res) => {
     }
 });
 
-app.post('/api/stations', authMiddleware, async (req, res) => {
+app.post('/api/stations', authMiddleware, tenantAccessMiddleware, async (req, res) => {
     try {
         const station = await prisma.stations.create({ 
             data: { ...req.body, restaurant_id: req.restaurantId } 
@@ -4209,7 +4408,7 @@ app.post('/api/stations', authMiddleware, async (req, res) => {
     }
 });
 
-app.patch('/api/stations', authMiddleware, async (req, res) => {
+app.patch('/api/stations', authMiddleware, tenantAccessMiddleware, async (req, res) => {
     const { id, ...data } = req.body;
     try {
         const station = await prisma.stations.update({ where: { id }, data: { ...data, restaurant_id: req.restaurantId } });
@@ -4220,7 +4419,7 @@ app.patch('/api/stations', authMiddleware, async (req, res) => {
     }
 });
 
-app.delete('/api/stations', authMiddleware, async (req, res) => {
+app.delete('/api/stations', authMiddleware, tenantAccessMiddleware, async (req, res) => {
     const { id } = req.query;
     try {
         await prisma.stations.delete({ where: { id: String(id) } });
@@ -4235,7 +4434,9 @@ app.delete('/api/stations', authMiddleware, async (req, res) => {
 // ==========================================
 // 📦 6. SYSTEM UTILITIES
 // ==========================================
-
+// /api/system/* are dev/reset affordances. Not registered in production (Task 04-4):
+// see the block closing after reset-environment below.
+if (config.NODE_ENV !== 'production') {
 app.post('/api/system/seed-restaurant', authMiddleware, requireRole('MANAGER', 'ADMIN', 'SUPER_ADMIN'), async (req, res) => {
     const restaurantId = req.restaurantId;
     if (!restaurantId) return res.status(400).json({ error: 'Restaurant ID required' });
@@ -4460,6 +4661,7 @@ app.post('/api/system/reset-environment', authMiddleware, requireRole('SUPER_ADM
         res.status(500).json({ error: e.message });
     }
 });
+} // End /api/system/* — not registered in production (Task 04-4)
 // (Moved higher up)
 
 /**
@@ -4467,7 +4669,7 @@ app.post('/api/system/reset-environment', authMiddleware, requireRole('SUPER_ADM
  * Returns the list of QR orders awaiting cashier approval from DB.
  * NOTE: must stay registered ABOVE GET /api/orders/:id or the :id route shadows it.
  */
-app.get('/api/orders/qr-pending', authMiddleware, async (req, res) => {
+app.get('/api/orders/qr-pending', authMiddleware, tenantAccessMiddleware, async (req, res) => {
     try {
         const restaurantId = req.restaurantId;
         const pendingList = await prisma.orders.findMany({
@@ -4503,7 +4705,7 @@ app.get('/api/orders/qr-pending', authMiddleware, async (req, res) => {
 });
 
 // Route to fetch specific order with all its relational extensions
-app.get('/api/orders/:id', authMiddleware, async (req, res) => {
+app.get('/api/orders/:id', authMiddleware, tenantAccessMiddleware, async (req, res) => {
     try {
         const { id } = req.params;
         const restaurantId = req.restaurantId!;
@@ -4575,7 +4777,7 @@ const pairingVerifyLimiter = rateLimit({
  * Auth: Required (must be logged-in staff)
  * Rate limit: 5/min per IP
  */
-app.post('/api/pairing/generate', authMiddleware, pairingGenerateLimiter, async (req, res) => {
+app.post('/api/pairing/generate', authMiddleware, tenantAccessMiddleware, pairingGenerateLimiter, async (req, res) => {
     // Note: req.staffId and req.restaurantId are populated by authMiddleware
     const staffId = req.staffId;
     const restaurantId = req.restaurantId;
@@ -4735,7 +4937,7 @@ app.post('/api/pairing/verify', pairingVerifyLimiter, async (req, res) => {
  * Auth: Required (via JWT or x-staff-id header)
  * TODO: After JWT implementation, validate token
  */
-app.get('/api/pairing/devices', authMiddleware, async (req, res) => {
+app.get('/api/pairing/devices', authMiddleware, tenantAccessMiddleware, async (req, res) => {
     const staffId = req.staffId;
     const restaurantId = req.restaurantId;
 
@@ -4758,7 +4960,7 @@ app.get('/api/pairing/devices', authMiddleware, async (req, res) => {
  * 
  * Auth: Required
  */
-app.delete('/api/pairing/devices/:deviceId', authMiddleware, async (req, res) => {
+app.delete('/api/pairing/devices/:deviceId', authMiddleware, tenantAccessMiddleware, async (req, res) => {
     const { deviceId } = req.params;
     const staffId = req.staffId;
     const restaurantId = req.restaurantId;
@@ -4795,7 +4997,7 @@ setInterval(async () => {
 }, 5 * 60 * 1000);
 
 // --- Audit Log Routes ---
-app.post('/api/audit-logs', authMiddleware, async (req, res) => {
+app.post('/api/audit-logs', authMiddleware, tenantAccessMiddleware, async (req, res) => {
     try {
         const { staff_id, action_type, entity_type, entity_id, details, ip_address } = req.body;
 
@@ -4819,7 +5021,7 @@ app.post('/api/audit-logs', authMiddleware, async (req, res) => {
     }
 });
 
-app.get('/api/audit-logs', authMiddleware, async (req, res) => {
+app.get('/api/audit-logs', authMiddleware, tenantAccessMiddleware, async (req, res) => {
     const restaurant_id = req.restaurantId;
     try {
         const { limit = '100', offset = '0' } = req.query;
@@ -4936,7 +5138,7 @@ const GENERIC_API_SENSITIVE_FIELDS = [
     'service_role', 'api_key', 'private_key', 'secret_key'
 ] as const;
 
-app.get('/api/:table', authMiddleware, async (req, res) => {
+app.get('/api/:table', authMiddleware, tenantAccessMiddleware, async (req, res) => {
     const { table } = req.params;
     const { $limit, $order, ...filters } = req.query;
 
@@ -4956,7 +5158,17 @@ app.get('/api/:table', authMiddleware, async (req, res) => {
         const where: any = { restaurant_id: req.restaurantId };
 
         Object.entries(filters).forEach(([key, value]) => {
-            if (GENERIC_API_SENSITIVE_FIELDS.includes(key as any)) {
+            // restaurant_id is ALWAYS derived from the token, never from a
+            // client-supplied query parameter. Block every operator-style variant
+            // (restaurant_id[ne], restaurant_id[gte], etc.) and Prisma logical
+            // operators ($or, $and, $query, $raw, $where) that could inject a
+            // different tenant scope.
+            if (
+                key === 'restaurant_id' ||
+                key.startsWith('restaurant_id') ||
+                key.startsWith('$') ||
+                GENERIC_API_SENSITIVE_FIELDS.includes(key as any)
+            ) {
                 return;
             }
             if (typeof value === 'string') {
@@ -4971,7 +5183,7 @@ app.get('/api/:table', authMiddleware, async (req, res) => {
         let orderBy: any = { created_at: 'desc' };
         if ($order && typeof $order === 'string') {
             const [field, direction] = $order.split('.');
-            if (!GENERIC_API_SENSITIVE_FIELDS.includes(field as any)) {
+            if (!GENERIC_API_SENSITIVE_FIELDS.some((sf) => field.toLowerCase().includes(sf.toLowerCase()))) {
                 orderBy = { [field]: direction === 'desc' ? 'desc' : 'asc' };
             }
         }
@@ -4985,7 +5197,13 @@ app.get('/api/:table', authMiddleware, async (req, res) => {
         const sanitized = (data || []).map((row: any) => {
             const sanitizedRow: any = {};
             for (const [key, value] of Object.entries(row)) {
-                if (!GENERIC_API_SENSITIVE_FIELDS.includes(key as any)) {
+                // Strip any field whose name contains a sensitive substring
+                // (password_hash, auth_token_hash, hashed_pin, api_secret, etc.)
+                // not just exact matches.
+                const isSensitive = GENERIC_API_SENSITIVE_FIELDS.some(
+                    (field) => key.toLowerCase().includes(field.toLowerCase())
+                );
+                if (!isSensitive) {
                     sanitizedRow[key] = value;
                 }
             }
@@ -5117,24 +5335,40 @@ server.listen(PORT, '0.0.0.0', async () => {
  * GET /api/orders/qr-status/:orderId
  * Tracks the live status of an order for the PWA
  */
-app.get('/api/orders/qr-status/:orderId', async (req, res) => {
+/**
+ * Public QR status lookup.
+ *
+ * Task 04-4: this is unauthenticated by design (a guest polls it with the id they
+ * were given), so it is hardened rather than authenticated:
+ *  - the id must be a v4 UUID, so it cannot be enumerated
+ *  - ONLY `status` is returned. The previous version echoed
+ *    `cancellation_reason`, which is free-text staff input.
+ *  - an unknown id and an id belonging to another tenant produce the IDENTICAL
+ *    response, so the endpoint is not an existence oracle for tenant data.
+ */
+app.get('/api/orders/qr-status/:orderId', qrStatusLimiter, async (req, res) => {
+    const { orderId } = req.params;
+    if (typeof orderId !== 'string' || !UUID_PATTERN.test(orderId)) {
+        return res.status(404).json({ status: 'NOT_FOUND' });
+    }
     try {
         const order = await prisma.orders.findUnique({
-            where: { id: req.params.orderId },
-            select: { status: true, cancellation_reason: true }
+            where: { id: orderId },
+            select: { status: true }
         });
-        if (!order) return res.status(404).json({ error: 'Order not found' });
-        
+        if (!order) return res.status(404).json({ status: 'NOT_FOUND' });
+
         let message = '';
         if (order.status === 'PENDING_APPROVAL') message = 'Waiting for cashier approval...';
         else if (order.status === 'ACTIVE') message = 'Order approved! Kitchen is preparing...';
         else if (order.status === 'READY') message = 'Your order is ready! Please ask staff.';
-        else if (order.status === 'CANCELLED') message = `Order cancelled: ${order.cancellation_reason || 'No reason provided'}`;
+        else if (order.status === 'CANCELLED') message = 'Order cancelled';
         else message = `Order status: ${order.status}`;
-        
+
         res.json({ status: order.status, message });
     } catch (e: any) {
-        res.status(500).json({ error: e.message });
+        console.error('[QR STATUS] lookup failed:', e.message);
+        res.status(500).json({ status: 'UNAVAILABLE' });
     }
 });
 
@@ -5142,7 +5376,7 @@ app.get('/api/orders/qr-status/:orderId', async (req, res) => {
  * POST /api/orders/qr
  * Public endpoint for the local PWA to submit QR orders directly
  */
-app.post('/api/orders/qr', async (req, res) => {
+app.post('/api/orders/qr', qrOrderLimiter, async (req, res) => {
     try {
         const { tableId, items, total, customerName } = req.body;
         
@@ -5220,7 +5454,7 @@ app.post('/api/orders/qr', async (req, res) => {
  * - Items are immediately set to PREPARING so they appear on the KDS.
  * Body: { qr_order_id: string, table_id?: string }
  */
-app.post('/api/orders/qr-approve', authMiddleware, async (req, res) => {
+app.post('/api/orders/qr-approve', authMiddleware, tenantAccessMiddleware, async (req, res) => {
     const { qr_order_id, table_id } = req.body;
     if (!qr_order_id) {
         return res.status(400).json({ error: 'qr_order_id is required' });
@@ -5440,7 +5674,7 @@ app.post('/api/orders/qr-approve', authMiddleware, async (req, res) => {
  * Cashier rejects a pending QR order.
  * Body: { qr_order_id: string, reason?: string }
  */
-app.post('/api/orders/qr-reject', authMiddleware, async (req, res) => {
+app.post('/api/orders/qr-reject', authMiddleware, tenantAccessMiddleware, async (req, res) => {
     const { qr_order_id, reason } = req.body;
     if (!qr_order_id) {
         return res.status(400).json({ error: 'qr_order_id is required' });

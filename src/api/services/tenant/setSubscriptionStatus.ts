@@ -10,6 +10,7 @@
  */
 import type { Prisma, PrismaClient, SubscriptionActorType, SubscriptionStatus } from '@prisma/client';
 import { getTrialDays } from './getTenantAccess';
+import { invalidateTenantAccessCache } from './tenantAccessCache';
 
 export interface SetSubscriptionStatusInput {
     restaurantId: string;
@@ -117,7 +118,13 @@ export async function setSubscriptionStatus(
     input: SetSubscriptionStatusInput,
     now: Date = new Date()
 ): Promise<SetSubscriptionStatusResult> {
-    return db.$transaction((tx) => applySubscriptionStatus(tx, input, now));
+    const result = await db.$transaction((tx) => applySubscriptionStatus(tx, input, now));
+    // Task 04-3: the edge cache must never outlive the status it was derived from,
+    // so a suspension takes effect on the very next write in this process.
+    // `setSubscriptionStatusInTransaction` cannot do this itself: it runs inside a
+    // boundary the caller owns and may still roll back.
+    if (result.changed) invalidateTenantAccessCache(input.restaurantId);
+    return result;
 }
 
 /**

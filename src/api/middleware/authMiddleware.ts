@@ -70,7 +70,7 @@ export async function authMiddleware(
       originalUrl.startsWith('/api/menu_categories') ||
       originalUrl.startsWith('/api/orders/qr-status')
     );
-    const isPublicOrderPost = req.method === 'POST' && originalUrl.startsWith('/api/orders/qr');
+    const isPublicOrderPost = req.method === 'POST' && (originalUrl === '/api/orders/qr' || originalUrl.startsWith('/api/orders/qr?'));
     
     if (isPublicMenuGet || isPublicOrderPost) {
       next();

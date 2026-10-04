@@ -7,6 +7,23 @@ const BASE_BACKOFF_MS = 1000;
 const LEASE_DURATION_MS = 30000;
 const BATCH_SIZE = 50;
 
+/**
+ * Task 04-3: is this tenant blocked?
+ *
+ * Deliberately a raw existence check against `restaurants.is_active` rather than
+ * `getTenantAccess`: this runs once per claimed row inside a hot loop, and the
+ * policy question here is only "may this tenant be touched at all", which is
+ * exactly the platform suspend switch.
+ */
+async function isTenantBlocked(restaurantId: string): Promise<boolean> {
+  const row = await prisma.restaurants.findUnique({
+    where: { id: restaurantId },
+    select: { is_active: true },
+  });
+  if (!row) return true;
+  return !row.is_active;
+}
+
 export class OutboxReader {
   private intervalId: NodeJS.Timeout | null = null;
   private readonly pollIntervalMs: number;
@@ -69,7 +86,10 @@ export class OutboxReader {
     const now = new Date();
     const leaseExpiry = new Date(Date.now() + LEASE_DURATION_MS);
 
-    const eligibleIds = await prisma.outbox.findMany({
+    // Task 04-3: a BLOCKED tenant's rows are SKIPPED, not failed. The outbox is a
+    // business-fact log, so an event must stay deliverable once the tenant is
+    // restored — failing it here would destroy a fact we are required to keep.
+    const candidates = await prisma.outbox.findMany({
       where: {
         OR: [
           {
@@ -86,10 +106,20 @@ export class OutboxReader {
           }
         ]
       },
-      select: { id: true },
+      select: { id: true, restaurant_id: true },
       orderBy: { created_at: 'asc' },
-      take: BATCH_SIZE
+      take: BATCH_SIZE * 4
     });
+
+    // Task 04-3: a BLOCKED tenant's rows are SKIPPED, never failed. The outbox holds
+    // business FACTS, so an event must still be deliverable after the tenant is
+    // restored; failing it here would destroy a fact we are required to keep.
+    const eligibleIds = [];
+    for (const candidate of candidates) {
+      if (await isTenantBlocked(candidate.restaurant_id)) continue;
+      eligibleIds.push(candidate);
+      if (eligibleIds.length >= BATCH_SIZE) break;
+    }
 
     if (eligibleIds.length === 0) return [];
 
