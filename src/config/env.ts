@@ -148,18 +148,26 @@ export function validateEnv(): EnvConfig {
           'EMAIL_PROVIDER must be "smtp" in production. Capture adapter is dev/test only.'
         );
       }
-       if (!finalConfig.SMTP_HOST || !finalConfig.SMTP_FROM || !finalConfig.PUBLIC_API_URL) {
-         throw new Error(
-           'SMTP_HOST, SMTP_FROM, and PUBLIC_API_URL are required when EMAIL_PROVIDER=smtp in production.'
-         );
-       }
-       // PUBLIC_API_URL must not be localhost in production.
-       if (finalConfig.PUBLIC_API_URL.includes('localhost') || finalConfig.PUBLIC_API_URL.includes('127.0.0.1')) {
-         throw new Error(
-           'PUBLIC_API_URL must not be localhost or 127.0.0.1 in production.'
-         );
-       }
-     }
+      if (!finalConfig.SMTP_HOST || !finalConfig.SMTP_FROM || !finalConfig.PUBLIC_API_URL) {
+        throw new Error(
+          'SMTP_HOST, SMTP_FROM, and PUBLIC_API_URL are required when EMAIL_PROVIDER=smtp in production.'
+        );
+      }
+      // PUBLIC_API_URL must not be localhost in production.
+      if (finalConfig.PUBLIC_API_URL.includes('localhost') || finalConfig.PUBLIC_API_URL.includes('127.0.0.1')) {
+        throw new Error(
+          'PUBLIC_API_URL must not be localhost or 127.0.0.1 in production.'
+        );
+      }
+      // AUDIT_HMAC_KEY is required in production: Commit 3 wires email delivery
+      // and verification audit logs to hmac() which calls getAuditHmacKey().
+      // Without it, createDelivery / verifyToken throw at runtime. Fail fast.
+      if (!finalConfig.AUDIT_HMAC_KEY) {
+        throw new Error(
+          'AUDIT_HMAC_KEY is required in production (Commit 3 email delivery + audit HMAC).'
+        );
+      }
+    }
     if (finalConfig.EMAIL_PROVIDER === 'smtp' && !finalConfig.SMTP_HOST) {
       throw new Error('SMTP_HOST is required when EMAIL_PROVIDER=smtp');
     }

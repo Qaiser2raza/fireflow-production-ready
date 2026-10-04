@@ -57,6 +57,7 @@ import { syncMenuToCloud } from './services/qr/MenuSync';
 import { EventBus, DomainEvent } from '../shared/lib/EventBus';
 import { OutboxReader } from './services/OutboxReader';
 import { IntegrationDispatcher } from './services/integration/IntegrationDispatcher';
+import { EmailDeliveryDispatcher, shouldRunEmailDispatcher } from './services/email/EmailDeliveryDispatcher';
 import { IntegrationRegistry } from './services/integration/IntegrationRegistry';
 import { MockConnector } from './services/integration/connectors/MockConnector';
 import { PaymentRegistry } from './services/payment/PaymentRegistry';
@@ -143,6 +144,7 @@ const eventBus = EventBus.getInstance();
 const outboxReader = new OutboxReader(1000);
 const integrationRegistry = IntegrationRegistry.getInstance();
 const integrationDispatcher = new IntegrationDispatcher(1000);
+const emailDeliveryDispatcher = new EmailDeliveryDispatcher(5000);
 
 eventBus.subscribe('ORDER_CREATED', (event: DomainEvent) => {
     io.to(`restaurant:${event.restaurantId}`).emit('db_change', {
@@ -5285,6 +5287,13 @@ server.listen(PORT, '0.0.0.0', async () => {
 
     outboxReader.start();
     integrationDispatcher.start();
+
+    // Task 05 Commit 3: background email delivery dispatcher.
+    // Only starts when an email provider is configured (smtp) or in dev/test
+    // (defaults to the capture adapter).
+    if (shouldRunEmailDispatcher()) {
+        emailDeliveryDispatcher.start();
+    }
 
     // QR Order Bridge (Async Background Sync)
     try {

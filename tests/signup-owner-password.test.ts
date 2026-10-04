@@ -41,6 +41,7 @@ const created = {
     tables: [] as string[],
     orderTypeDefaults: [] as string[],
     chartOfAccounts: [] as string[],
+    emailDeliveries: [] as string[],
 };
 
 const unique = () => crypto.randomBytes(6).toString('hex');
@@ -74,6 +75,7 @@ async function trackProvisioning(result: any) {
     created.chartOfAccounts.push(...(await prisma.chart_of_accounts.findMany({ where: { restaurant_id: restaurantId }, select: { id: true } })).map(c => c.id));
     created.outbox.push(...(await prisma.outbox.findMany({ where: { restaurant_id: restaurantId }, select: { id: true } })).map(o => o.id));
     created.auditLogs.push(...(await prisma.audit_logs.findMany({ where: { restaurant_id: restaurantId }, select: { id: true } })).map(a => a.id));
+    created.emailDeliveries.push(...(await prisma.email_deliveries.findMany({ where: { restaurant_id: restaurantId }, select: { id: true } })).map(d => d.id));
     created.memberships.push(...(await prisma.memberships.findMany({ where: { restaurant_id: restaurantId }, select: { id: true } })).map(m => m.id));
     created.users.push(...(await prisma.users.findMany({ where: { email: { equals: String(result.verificationEmail || ''), mode: 'insensitive' } }, select: { id: true } })).map(u => u.id));
     created.tokens.push(...(await prisma.email_verification_tokens.findMany({ where: { restaurant_id: restaurantId }, select: { id: true } })).map(t => t.id));
@@ -87,6 +89,7 @@ async function teardown() {
     };
     await byId(prisma.memberships, created.memberships);
     await byId(prisma.email_verification_tokens, created.tokens);
+    await byId(prisma.email_deliveries, created.emailDeliveries);
     await byId(prisma.owner_invites, created.invites);
     await byId(prisma.outbox, created.outbox);
     await byId(prisma.audit_logs, created.auditLogs);

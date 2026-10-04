@@ -10,6 +10,7 @@
  * - Retry with exponential backoff.
  */
 import { prisma } from '../../../shared/lib/prisma';
+import type { PrismaClient } from '@prisma/client';
 import type { EmailDeliveryStatus } from '@prisma/client';
 import { getEmailAdapter } from './EmailAdapterFactory';
 import { getPublicApiUrl, getEmailTimingConfig } from '../../../config/env';
@@ -21,6 +22,8 @@ export interface CreateDeliveryInput {
   template: string;
 }
 
+type DeliveryDb = Pick<PrismaClient, 'email_deliveries' | 'audit_logs' | 'email_verification_tokens'>;
+
 export interface DispatchResult {
   deliveryId: string;
   status: EmailDeliveryStatus;
@@ -28,12 +31,31 @@ export interface DispatchResult {
 
 export class EmailDeliveryService {
   /**
+   * Log a delivery-outcome audit event. Never stores plaintext email, token, or URL.
+   */
+  private static async logDeliveryAudit(
+    deliveryId: string,
+    actionType: string,
+    details: Record<string, any>
+  ): Promise<void> {
+    await prisma.audit_logs.create({
+      data: {
+        action_type: actionType,
+        entity_type: 'email_delivery',
+        entity_id: deliveryId,
+        details,
+      },
+    }).catch(() => {});
+  }
+
+  /**
    * Create a new delivery row in PENDING state.
    * The delivery row NEVER stores the token value or rendered URL —
    * only the token id (UUID reference).
    */
-  static async createDelivery(input: CreateDeliveryInput): Promise<string> {
-    const delivery = await prisma.email_deliveries.create({
+  static async createDelivery(input: CreateDeliveryInput, db?: DeliveryDb): Promise<string> {
+    const client = db || prisma;
+    const delivery = await client.email_deliveries.create({
       data: {
         restaurant_id: input.restaurantId || undefined,
         email_verification_token_id: input.emailVerificationTokenId || undefined,
@@ -45,13 +67,13 @@ export class EmailDeliveryService {
 
     // Audit log (no plaintext email/token/URL — only HMAC recipient hash).
     if (input.emailVerificationTokenId) {
-      const tokenRow = await prisma.email_verification_tokens.findUnique({
+      const tokenRow = await client.email_verification_tokens.findUnique({
         where: { id: input.emailVerificationTokenId },
         select: { email: true },
       });
       if (tokenRow) {
         const recipientHash = await hmac(tokenRow.email);
-        await prisma.audit_logs.create({
+        await client.audit_logs.create({
           data: {
             restaurant_id: input.restaurantId || undefined,
             action_type: 'EMAIL_DELIVERY_CREATED',
@@ -136,15 +158,19 @@ export class EmailDeliveryService {
     });
 
     if (!delivery || delivery.status !== 'PROCESSING') {
+      await this.logDeliveryAudit(deliveryId, 'EMAIL_DELIVERY_SKIPPED', {
+        reason: 'delivery row not found or not in PROCESSING state',
+      });
       return { deliveryId, status: 'SKIPPED' };
     }
 
     // Check token state BEFORE attempting delivery.
     // Superseded or expired token → SKIPPED (not DEAD_LETTER).
+    let recipientHash: string | null = null;
     if (delivery.email_verification_token_id) {
       const tokenRow = await prisma.email_verification_tokens.findUnique({
         where: { id: delivery.email_verification_token_id },
-        select: { used: true, expires_at: true },
+        select: { used: true, expires_at: true, email: true },
       });
 
       if (!tokenRow) {
@@ -152,13 +178,15 @@ export class EmailDeliveryService {
         return { deliveryId, status: 'SKIPPED' };
       }
 
+      recipientHash = await hmac(tokenRow.email);
+
       if (tokenRow.used) {
-        await this.markSkipped(deliveryId, 'verification token already used (superseded)');
+        await this.markSkipped(deliveryId, 'verification token already used (superseded)', recipientHash);
         return { deliveryId, status: 'SKIPPED' };
       }
 
       if (new Date() > tokenRow.expires_at) {
-        await this.markSkipped(deliveryId, 'verification token expired');
+        await this.markSkipped(deliveryId, 'verification token expired', recipientHash);
         return { deliveryId, status: 'SKIPPED' };
       }
     }
@@ -184,6 +212,13 @@ export class EmailDeliveryService {
             lock_expires_at: null,
           },
         });
+        if (recipientHash) {
+          await this.logDeliveryAudit(deliveryId, 'EMAIL_DELIVERY_SENT', {
+            template: delivery.template,
+            recipient_hash: recipientHash,
+            provider_message_id: result.provider_message_id,
+          });
+        }
         return { deliveryId, status: 'SENT' };
       }
 
@@ -196,7 +231,7 @@ export class EmailDeliveryService {
   }
 
   private static async handleFailure(
-    delivery: { attempt_count: number; id: string },
+    delivery: { attempt_count: number; id: string; template: string; restaurant_id: string | null },
     permanent: boolean,
     errorMessage: string,
     timing: { maxAttempts: number; initialBackoffSec: number; maxBackoffSec: number }
@@ -214,6 +249,11 @@ export class EmailDeliveryService {
           lock_expires_at: null,
         },
       });
+      await this.logDeliveryAudit(delivery.id, 'EMAIL_DELIVERY_DEAD_LETTER', {
+        template: delivery.template,
+        error_category: 'permanent',
+        last_error: errorMessage,
+      });
       return { deliveryId: delivery.id, status: 'DEAD_LETTER' };
     }
 
@@ -227,6 +267,11 @@ export class EmailDeliveryService {
           lock_owner: null,
           lock_expires_at: null,
         },
+      });
+      await this.logDeliveryAudit(delivery.id, 'EMAIL_DELIVERY_DEAD_LETTER', {
+        template: delivery.template,
+        error_category: 'max_attempts_exhausted',
+        last_error: errorMessage,
       });
       return { deliveryId: delivery.id, status: 'DEAD_LETTER' };
     }
@@ -247,10 +292,18 @@ export class EmailDeliveryService {
       },
     });
 
+    await this.logDeliveryAudit(delivery.id, 'EMAIL_DELIVERY_RETRY', {
+      template: delivery.template,
+      error_category: 'transient',
+      next_attempt: nextAttempt,
+      backoff_sec: backoffSec,
+      last_error: errorMessage,
+    });
+
     return { deliveryId: delivery.id, status: 'PENDING' };
   }
 
-  private static async markSkipped(deliveryId: string, reason: string): Promise<void> {
+  private static async markSkipped(deliveryId: string, reason: string, recipientHash?: string): Promise<void> {
     await prisma.email_deliveries.update({
       where: { id: deliveryId },
       data: {
@@ -261,5 +314,11 @@ export class EmailDeliveryService {
         lock_expires_at: null,
       },
     });
+    if (recipientHash) {
+      await this.logDeliveryAudit(deliveryId, 'EMAIL_DELIVERY_SKIPPED', {
+        reason,
+        recipient_hash: recipientHash,
+      });
+    }
   }
 }

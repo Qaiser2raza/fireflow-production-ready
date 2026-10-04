@@ -73,6 +73,9 @@ async function cleanup(): Promise<void> {
     // email_verification_tokens holds no FK to restaurants, so the address is
     // cleared by restaurant id via the staff row first.
     for (const restaurantId of trash) {
+        await prisma.email_deliveries.deleteMany({
+            where: { restaurant_id: restaurantId },
+        }).catch(() => {});
         const staff = await prisma.staff.findMany({ where: { restaurant_id: restaurantId }, select: { id: true } });
         await prisma.email_verification_tokens.deleteMany({
             where: { restaurant_id: restaurantId },
@@ -89,8 +92,8 @@ async function runTests(): Promise<void> {
     console.log('\n--- a single mint invalidates the previous token ---');
     {
         const f = await makeFixture();
-        const first = await EmailVerificationService.createVerificationEmail(f.email, f.staffId, f.restaurantId);
-        const second = await EmailVerificationService.createVerificationEmail(f.email, f.staffId, f.restaurantId);
+        const first = (await EmailVerificationService.createVerificationEmail(f.email, f.staffId, f.restaurantId)).token;
+        const second = (await EmailVerificationService.createVerificationEmail(f.email, f.staffId, f.restaurantId)).token;
 
         const firstRow = await prisma.email_verification_tokens.findUnique({ where: { token: first } });
         const secondRow = await prisma.email_verification_tokens.findUnique({ where: { token: second } });
@@ -106,7 +109,7 @@ async function runTests(): Promise<void> {
         const f = await makeFixture();
 
         // A token that exists BEFORE the burst: it must be invalidated by it.
-        const preExisting = await EmailVerificationService.createVerificationEmail(f.email, f.staffId, f.restaurantId);
+        const preExisting = (await EmailVerificationService.createVerificationEmail(f.email, f.staffId, f.restaurantId)).token;
 
         const issued = await Promise.all(
             Array.from({ length: CONCURRENCY }, () =>
@@ -121,7 +124,7 @@ async function runTests(): Promise<void> {
         });
 
         assert(`all ${CONCURRENCY} concurrent mints returned a distinct token`,
-            new Set(issued).size === CONCURRENCY, String(new Set(issued).size));
+            new Set(issued.map(r => r.token)).size === CONCURRENCY, String(new Set(issued.map(r => r.token)).size));
         assert(`exactly one live token survives ${CONCURRENCY} concurrent resends`,
             live.length === 1, `live=${live.length}`);
         assert('every row for the address is accounted for',
@@ -136,7 +139,8 @@ async function runTests(): Promise<void> {
 
         console.log('\n--- the surviving token verifies exactly once ---');
         const survivor = live[0];
-        assert('the survivor is one of the tokens the burst issued', issued.includes(survivor));
+        assert('the survivor is one of the tokens the burst issued',
+            issued.some((r) => r.token === survivor));
 
         const verified = await EmailVerificationService.verifyToken(survivor);
         assert('the surviving token verifies', verified.valid === true, verified.error);
@@ -159,16 +163,16 @@ async function runTests(): Promise<void> {
     console.log('\n--- a caller-supplied transaction joins the same lock ---');
     {
         const f = await makeFixture();
-        const outside = await EmailVerificationService.createVerificationEmail(f.email, f.staffId, f.restaurantId);
+        const outside = (await EmailVerificationService.createVerificationEmail(f.email, f.staffId, f.restaurantId)).token;
 
         const inside = await prisma.$transaction(async (tx) => {
-            const token = await EmailVerificationService.createVerificationEmail(f.email, f.staffId, f.restaurantId, tx);
+            const result = await EmailVerificationService.createVerificationEmail(f.email, f.staffId, f.restaurantId, tx);
             // Inside the same transaction the caller sees its own write, which
             // proves the token was created on the injected client, not a separate
             // connection that could have committed independently.
-            const visible = await tx.email_verification_tokens.findUnique({ where: { token } });
+            const visible = await tx.email_verification_tokens.findUnique({ where: { token: result.token } });
             assert('the token was created on the injected transaction client', visible?.used === false);
-            return token;
+            return result.token;
         });
 
         const outsideRow = await prisma.email_verification_tokens.findUnique({ where: { token: outside } });

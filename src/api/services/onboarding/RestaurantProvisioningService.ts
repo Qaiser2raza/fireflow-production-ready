@@ -4,6 +4,7 @@ import bcrypt from 'bcrypt';
 import { SubscriptionStatus } from '@prisma/client';
 import { platformAuthService } from '../platform/PlatformAuthService';
 import { EmailVerificationService } from '../EmailVerificationService';
+import { EmailDeliveryService } from '../email/EmailDeliveryService';
 import { BCRYPT_COST } from '../../controllers/AuthController';
 import { getTrialDays } from '../tenant/getTenantAccess';
 import { prisma } from '../../../shared/lib/prisma';
@@ -32,6 +33,10 @@ export interface ProvisioningResult {
   ownerInviteId?: string;
   /** Single-use verification token. Never sent in an HTTP response. */
   verificationToken?: string;
+  /** Row id of the verification token (for email delivery). */
+  verificationTokenId?: string;
+  /** Row id of the email delivery created atomically with the token. */
+  deliveryId?: string;
   errorCode?: string;
   error?: string;
 }
@@ -200,7 +205,7 @@ export class RestaurantProvisioningService {
         // M035 Phase 1: Create 48-hour email verification token for the owner
         const verificationToken = EmailVerificationService.generateToken();
         const verificationExpiresAt = EmailVerificationService.getTokenExpiry();
-        await tx.email_verification_tokens.create({
+        const createdToken = await tx.email_verification_tokens.create({
           data: {
             email: normalizedEmail,
             staff_id: ownerStaff.id,
@@ -210,6 +215,15 @@ export class RestaurantProvisioningService {
             used: false,
           },
         });
+
+        // Create the email delivery row INSIDE the provisioning transaction,
+        // so token + delivery are atomic: a failure rolls back the entire
+        // onboarding operation (no orphan token without a delivery).
+        const deliveryId = await EmailDeliveryService.createDelivery({
+          emailVerificationTokenId: createdToken.id,
+          template: 'email_verification',
+          restaurantId: restaurant.id,
+        }, tx);
 
         const defaultSection = await tx.sections.create({
           data: {
@@ -338,6 +352,8 @@ export class RestaurantProvisioningService {
           },
           ownerInviteId: ownerInvite.id,
           verificationToken,
+          verificationTokenId: createdToken.id,
+          deliveryId,
         };
       });
 
@@ -353,6 +369,8 @@ export class RestaurantProvisioningService {
         ownerStaff: result.ownerStaff,
         ownerInviteId: result.ownerInviteId,
         verificationToken: result.verificationToken,
+        verificationTokenId: result.verificationTokenId,
+        deliveryId: result.deliveryId,
       };
     } catch (error: any) {
       console.error('[PROVISIONING] Error:', error.message);

@@ -2,6 +2,8 @@
 import crypto from 'crypto';
 import type { PrismaClient } from '@prisma/client';
 import { prisma } from '../../shared/lib/prisma';
+import { hmac } from './security/hmac';
+import { EmailDeliveryService } from './email/EmailDeliveryService';
 
 /**
  * A real client or a transaction client. The advisory lock below is only
@@ -9,7 +11,7 @@ import { prisma } from '../../shared/lib/prisma';
  * capability (`email_verification_tokens` + raw access) rather than the full
  * PrismaClient, which keeps a `Prisma.TransactionClient` assignable to it.
  */
-type VerificationDb = Pick<PrismaClient, 'email_verification_tokens' | '$executeRaw'>;
+type VerificationDb = Pick<PrismaClient, 'email_verification_tokens' | 'email_deliveries' | 'audit_logs' | '$executeRaw'>;
 
 export interface EmailVerificationTokenResult {
   id: string;
@@ -19,6 +21,12 @@ export interface EmailVerificationTokenResult {
   restaurantId?: string | null;
   expiresAt: Date;
   used: boolean;
+}
+
+export interface VerificationTokenResult {
+  token: string;
+  tokenId: string;
+  deliveryId: string;
 }
 
 export class EmailVerificationService {
@@ -64,20 +72,12 @@ export class EmailVerificationService {
     staffId?: string | null,
     restaurantId?: string | null,
     db?: VerificationDb
-  ): Promise<string> {
+  ): Promise<VerificationTokenResult> {
     const normalizedEmail = email.toLowerCase().trim();
     const token = this.generateToken();
     const expiresAt = this.getTokenExpiry();
 
-    const invalidateThenCreate = async (client: VerificationDb): Promise<void> => {
-      // Serialize every mint for this address. hashtextextended gives a stable
-      // 64-bit key; the lock namespace is per-database, so the key is prefixed
-      // with the feature name to keep it out of the way of any other advisory
-      // lock in this database.
-      //
-      // $executeRaw, not $queryRaw: pg_advisory_xact_lock returns void, which
-      // Prisma cannot deserialize into a row. $executeRaw only reports how many
-      // rows the statement touched, which is all we need.
+    const invalidateThenCreate = async (client: VerificationDb): Promise<string> => {
       const lockKey = `email_verification:${normalizedEmail}`;
       await client.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`;
 
@@ -91,7 +91,7 @@ export class EmailVerificationService {
         },
       });
 
-      await client.email_verification_tokens.create({
+      const created = await client.email_verification_tokens.create({
         data: {
           email: normalizedEmail,
           staff_id: staffId || null,
@@ -101,15 +101,24 @@ export class EmailVerificationService {
           used: false,
         },
       });
+
+      return created.id;
     };
 
+    let tokenId: string;
     if (db) {
-      await invalidateThenCreate(db);
+      tokenId = await invalidateThenCreate(db);
     } else {
-      await prisma.$transaction((tx) => invalidateThenCreate(tx));
+      tokenId = await prisma.$transaction((tx) => invalidateThenCreate(tx));
     }
 
-    return token;
+    const deliveryId = await EmailDeliveryService.createDelivery({
+      emailVerificationTokenId: tokenId,
+      template: 'email_verification',
+      restaurantId: restaurantId || null,
+    }, db);
+
+    return { token, tokenId, deliveryId };
   }
 
   /**
@@ -162,8 +171,9 @@ export class EmailVerificationService {
   }
 
   /**
-   * Validates the token, checks non-expiry and unused status, marks it as used,
-   * and returns the verified token payload.
+    * Validates the token, checks non-expiry and unused status, marks it as used,
+    * and returns the verified token payload. Emits audit events for success
+    * and failure outcomes.
    */
   static async verifyToken(token: string): Promise<{
     valid: boolean;
@@ -182,14 +192,53 @@ export class EmailVerificationService {
     });
 
     if (!record) {
+      await prisma.audit_logs.create({
+        data: {
+          action_type: 'EMAIL_VERIFICATION_FAILED',
+          entity_type: 'email_verification_token',
+          details: {
+            reason: 'unknown_token',
+          },
+        },
+      }).catch(() => {});
       return { valid: false, error: 'Invalid or unknown verification token' };
     }
 
     if (record.used) {
+      const recipientHash = await hmac(record.email);
+      await prisma.audit_logs.create({
+        data: {
+          restaurant_id: record.restaurant_id || undefined,
+          staff_id: record.staff_id || undefined,
+          action_type: 'EMAIL_VERIFICATION_FAILED',
+          entity_type: 'email_verification_token',
+          entity_id: record.id,
+          details: {
+            recipient_hash: recipientHash,
+            reason: 'already_used',
+            template: 'email_verification',
+          },
+        },
+      });
       return { valid: false, error: 'Verification token has already been used' };
     }
 
     if (new Date() > record.expires_at) {
+      const recipientHash = await hmac(record.email);
+      await prisma.audit_logs.create({
+        data: {
+          restaurant_id: record.restaurant_id || undefined,
+          staff_id: record.staff_id || undefined,
+          action_type: 'EMAIL_VERIFICATION_FAILED',
+          entity_type: 'email_verification_token',
+          entity_id: record.id,
+          details: {
+            recipient_hash: recipientHash,
+            reason: 'expired',
+            template: 'email_verification',
+          },
+        },
+      });
       return { valid: false, error: 'Verification token has expired (48-hour limit)' };
     }
 
@@ -197,6 +246,21 @@ export class EmailVerificationService {
     await prisma.email_verification_tokens.update({
       where: { id: record.id },
       data: { used: true },
+    });
+
+    const recipientHash = await hmac(record.email);
+    await prisma.audit_logs.create({
+      data: {
+        restaurant_id: record.restaurant_id || undefined,
+        staff_id: record.staff_id || undefined,
+        action_type: 'EMAIL_VERIFICATION_SUCCEEDED',
+        entity_type: 'email_verification_token',
+        entity_id: record.id,
+        details: {
+          recipient_hash: recipientHash,
+          template: 'email_verification',
+        },
+      },
     });
 
     return {
