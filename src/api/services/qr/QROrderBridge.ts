@@ -192,6 +192,47 @@ class QROrderBridge extends EventEmitter {
         // Use the cloud order ID if provided, otherwise generate local
         const localOrderId = orderData.id || crypto.randomUUID();
 
+        // ── Price recomputation (Task 06) ──────────────────────────────
+        // NEVER trust client-supplied prices. Look up each menu_item from
+        // the DB and recompute line totals from authoritative server data.
+        const orderItems = await Promise.all(
+            orderData.items.map(async (item) => {
+                const menuItem = await prisma.menu_items.findFirst({
+                    where: {
+                        id: item.menu_item_id,
+                        restaurant_id: this.restaurantId,
+                        is_available: true,
+                    },
+                    select: { id: true, price: true, name: true },
+                });
+
+                if (!menuItem) {
+                    throw new Error(
+                        `Menu item ${item.menu_item_id} not found or unavailable at this restaurant.`
+                    );
+                }
+
+                const unitPrice = Number(menuItem.price);
+                const quantity = item.quantity;
+                const totalPrice = unitPrice * quantity;
+
+                return {
+                    quantity,
+                    unit_price: unitPrice,
+                    total_price: totalPrice,
+                    special_instructions: item.special_instructions || '',
+                    item_name: menuItem.name,
+                    item_status: 'PENDING' as const,
+                    menu_items: {
+                        connect: { id: menuItem.id },
+                    },
+                };
+            })
+        );
+
+        // Recompute order subtotal from authoritative line totals
+        const computedSubtotal = orderItems.reduce((sum, item) => sum + item.total_price, 0);
+
         // Ensure table ID is resolved — try multiple strategies:
         let resolvedTableId = orderData.table_id;
 
@@ -224,25 +265,12 @@ class QROrderBridge extends EventEmitter {
             }
         }
 
-        // Map items
-        const orderItems = orderData.items.map(item => ({
-            quantity: item.quantity,
-            unit_price: item.unit_price,
-            total_price: item.quantity * item.unit_price,
-            special_instructions: item.special_instructions || '',
-            item_name: item.name,
-            item_status: 'PENDING' as const,
-            menu_items: {
-                connect: { id: item.menu_item_id }
-            }
-        }));
-
         // Insert directly into local Postgres
         const order = await prisma.orders.create({
             data: {
                 id: localOrderId,
                 restaurant_id: this.restaurantId,
-                total: orderData.subtotal,
+                total: computedSubtotal,
                 type: 'QR', // Requires schema update
                 status: 'PENDING_APPROVAL', // Requires schema update
                 customer_name: orderData.customer_name || 'Guest',

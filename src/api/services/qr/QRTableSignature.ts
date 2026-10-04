@@ -8,9 +8,16 @@
  */
 
 import crypto from 'crypto';
+import type { PrismaClient } from '@prisma/client';
+import { prisma } from '../../../shared/lib/prisma';
+import { getQrTableSecret } from '../../../config/env';
+
+type QRDb = Pick<PrismaClient, 'restaurants' | 'tables'>;
 
 // Signature validity window: 24 hours (so printed QR codes work all day)
-const SIG_VALIDITY_MS = 24 * 60 * 60 * 1000;
+// Removed: printed table QR codes are permanent; the HMAC signature provides
+// tamper protection. Revocation/rotation is a separate mechanism (future work).
+// const SIG_VALIDITY_MS = 24 * 60 * 60 * 1000;
 
 /**
  * Generates a URL-safe HMAC-SHA256 signature for a table QR code.
@@ -37,12 +44,21 @@ export function generateTableSignature(
 }
 
 /**
- * Verifies that a table QR signature is valid and not expired.
+ * Verifies a table QR signature.
+ *
+ * The signature is a static HMAC-SHA256 over `restaurantId:tableNumber:ts`.
+ * It does NOT expire — printed table QR codes are permanent. Tamper protection
+ * comes from the HMAC: only someone holding QR_TABLE_SECRET could have produced
+ * a valid signature for this restaurant+table pair. Revocation/rotation is a
+ * separate mechanism (re-signing printed codes after a secret rotation).
+ *
+ * The `ts` parameter is still validated as present (it is part of the signed
+ * payload) but is NOT checked for freshness.
  *
  * @param restaurantId  - UUID from local restaurant context
  * @param tableNumber   - Table number from URL param
  * @param sig           - Signature from URL param
- * @param ts            - Timestamp from URL param (seconds)
+ * @param ts            - Timestamp from URL param (seconds, must be present)
  * @param secret        - Per-restaurant HMAC secret
  */
 export function verifyTableSignature(
@@ -52,16 +68,12 @@ export function verifyTableSignature(
     ts: number,
     secret: string
 ): { valid: boolean; reason?: string } {
-    // 1. Check timestamp freshness
-    const ageMs = Date.now() - ts * 1000;
-    if (ageMs > SIG_VALIDITY_MS) {
-        return { valid: false, reason: 'QR code has expired. Ask staff for a fresh code.' };
-    }
-    if (ageMs < -60_000) {
-        return { valid: false, reason: 'QR code timestamp is in the future. Check system clock.' };
+    // The timestamp must be a valid positive integer (part of the signed payload).
+    if (typeof ts !== 'number' || isNaN(ts) || ts <= 0) {
+        return { valid: false, reason: 'Invalid timestamp.' };
     }
 
-    // 2. Recompute expected signature
+    // Recompute expected signature from the same payload
     const { sig: expectedSig } = generateTableSignature(restaurantId, tableNumber, secret, ts);
 
     // 3. Constant-time comparison to prevent timing attacks
@@ -99,4 +111,87 @@ export function buildTableQRUrl(
 ): string {
     const { sig, ts } = generateTableSignature(restaurantId, tableNumber, secret);
     return `${baseUrl}/menu/${restaurantSlug}/order?table=${tableNumber}&sig=${sig}&ts=${ts}`;
+}
+
+/**
+ * Verifies a QR credential (slug + table + sig + ts) and returns the
+ * resolved restaurant and table.
+ *
+ * This is the authoritative trust boundary for public QR routes. The slug
+ * identifies the restaurant; the HMAC signature proves the table number was
+ * issued by someone holding the server-side QR_TABLE_SECRET. Signatures do
+ * NOT expire — printed table QR codes are permanent. Revocation/rotation
+ * is a separate mechanism (re-signing after secret rotation).
+ *
+ * Fail-closed: missing slug, unknown slug, missing/invalid signature, or
+ * a table that doesn't belong to the restaurant all return an error.
+ */
+export interface ResolvedQRTable {
+    restaurantId: string;
+    restaurantSlug: string;
+    tableId: string;
+    tableNumber: number;
+    tableLabel: string;
+}
+
+export async function verifyQRRequest(
+    slug: string | undefined,
+    table: string | number | undefined,
+    sig: string | undefined,
+    ts: string | number | undefined,
+    db: QRDb = prisma
+): Promise<{ valid: true; restaurantId: string; table: ResolvedQRTable } | { valid: false; reason: string }> {
+    if (!slug) {
+        return { valid: false, reason: 'slug is required for QR tenant resolution' };
+    }
+
+    const normalizedSlug = slug.toLowerCase().trim();
+
+    const restaurant = await db.restaurants.findFirst({
+        where: { slug: normalizedSlug },
+        select: { id: true, slug: true },
+    });
+
+    if (!restaurant) {
+        return { valid: false, reason: 'Restaurant not found for this QR code' };
+    }
+
+    if (!sig || !ts) {
+        return { valid: false, reason: 'Signature and timestamp are required' };
+    }
+
+    const tableNumber = typeof table === 'string' ? parseInt(table, 10) : table;
+    if (typeof tableNumber !== 'number' || isNaN(tableNumber) || tableNumber <= 0) {
+        return { valid: false, reason: 'Invalid table number' };
+    }
+
+    // Verify the HMAC table signature
+    const secret = getQrTableSecret();
+    const result = verifyTableSignature(restaurant.id, tableNumber, sig, Number(ts), secret);
+
+    if (!result.valid) {
+        return { valid: false, reason: result.reason || 'Invalid table signature' };
+    }
+
+    // Resolve the table within this restaurant
+    const tableRow = await db.tables.findFirst({
+        where: { restaurant_id: restaurant.id, name: String(tableNumber) },
+        select: { id: true, name: true },
+    });
+
+    if (!tableRow) {
+        return { valid: false, reason: `Table ${tableNumber} not found at this restaurant` };
+    }
+
+    return {
+        valid: true,
+        restaurantId: restaurant.id,
+        table: {
+            restaurantId: restaurant.id,
+            restaurantSlug: restaurant.slug || '',
+            tableId: tableRow.id,
+            tableNumber: tableNumber,
+            tableLabel: tableRow.name,
+        },
+    };
 }

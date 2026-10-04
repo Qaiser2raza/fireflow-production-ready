@@ -58,7 +58,7 @@ function exemptReviewTests(): void {
     assert(`EXEMPT ${entry.pattern} has a reason`, hasReason, entry.pattern);
   }
 
-  // /api/orders/qr (POST) — public order creation; tenant from RESTAURANT_ID env / findFirst.
+  // /api/orders/qr (POST) — public order creation; tenant from signed slug credential.
   const qrPost = EXEMPT_ROUTES.find((e) => e.pattern === '/api/orders/qr');
   assert('POST /api/orders/qr is EXEMPT (public QR submission)', qrPost !== undefined);
   assert('  qr POST is rate-limited (qrOrderLimiter)', serverSrc.includes('qrOrderLimiter'));
@@ -131,8 +131,9 @@ function qrStatusTests(): void {
   // The route selects only `status` — no price/name/phone fields.
   const idx = serverSrc.indexOf('app.get(\'/api/orders/qr-status/:orderId\'');
   assert('qr-status route found', idx >= 0);
-  const routeBody = serverSrc.slice(idx, idx + 800);
+  const routeBody = serverSrc.slice(idx, idx + 1500);
   assert('qr-status selects only status column', routeBody.includes('select: { status: true }'));
+  assert('qr-status scopes order lookup by restaurant_id (cross-tenant protection)', routeBody.includes('restaurant_id: restaurantId'));
   assert('qr-status does NOT select cancellation_reason (leaked before)', !routeBody.includes('cancellation_reason'));
   assert('qr-status returns { status: ... } for unknown', routeBody.includes("{ status: 'NOT_FOUND' }"));
 }
@@ -538,6 +539,7 @@ async function productionLockoutTest(): Promise<void> {
     SMTP_FROM: 'no-reply@example.com',
     PUBLIC_API_URL: 'https://example.com',
     AUDIT_HMAC_KEY: 'test-audit-key-not-for-production-use-only-32+chars',
+    QR_TABLE_SECRET: 'test-qr-secret-not-for-production-use-only',
   };
   const child = spawn(process.execPath, ['--import', 'tsx', 'src/api/server.ts'], {
     env,
@@ -617,7 +619,7 @@ async function menuCategoriesTests(): Promise<void> {
   // Static: route must NOT read restaurant_id from req.query.
   const menuIdx = serverSrc.indexOf("app.get('/api/menu_categories'");
   assert('menu_categories route found', menuIdx >= 0);
-  const handler = serverSrc.slice(menuIdx, menuIdx + 800);
+  const handler = serverSrc.slice(menuIdx, menuIdx + 1500);
 
   assert('menu_categories does NOT read restaurant_id from query',
     !handler.includes("req.query.restaurant_id") && !handler.includes("const { restaurant_id")
@@ -626,13 +628,15 @@ async function menuCategoriesTests(): Promise<void> {
         ? true
         : !handler.includes("restaurant_id, format") || handler.includes("format }")
   );
-  assert('menu_categories reads RESTAURANT_ID from env', handler.includes('process.env.RESTAURANT_ID'));
+  assert('menu_categories reads tenant from signed slug credential (Task 06)', handler.includes('verifyQRRequest'));
+  assert('menu_categories does NOT use RESTAURANT_ID env', !handler.includes('process.env.RESTAURANT_ID'));
+  assert('menu_categories does NOT use findFirst fallback', !handler.slice(menuIdx, menuIdx + 800).includes('findFirst'));
   assert('menu_categories uses qrMenuLimiter', handler.includes('qrMenuLimiter'));
   assert('menu_categories uses select for public fields', handler.includes('select:'));
   assert('menu_categories does NOT select created_at (internal field)', !handler.match(/select:\s*\{[^}]*created_at/));
 
-  // Behavioral: verify the source enforces env-based tenant scope.
-  // (A live HTTP test would require a running server with RESTAURANT_ID set;
+  // Behavioral: verify the source enforces slug-based tenant scope.
+  // (A live HTTP test would require a running server with QR_TABLE_SECRET set;
   // the static checks above + the Prisma simulation below cover the contract.)
   const restaurantA = await prisma.restaurants.create({
     data: {
@@ -649,15 +653,15 @@ async function menuCategoriesTests(): Promise<void> {
     await prisma.menu_categories.create({ data: { id: crypto.randomUUID(), restaurant_id: restaurantA.id, name: 'Lunch', priority: 1 } as any });
     await prisma.menu_categories.create({ data: { id: crypto.randomUUID(), restaurant_id: restaurantA.id, name: 'Dinner', priority: 2 } as any });
 
-    // Simulate the where clause the handler would build with RESTAURANT_ID env.
+    // Simulate the where clause the handler would build with slug-based resolution.
     // A client-supplied restaurant_id must be ignored.
     const clientSuppliedId = crypto.randomUUID(); // a DIFFERENT restaurant's UUID
-    const simulatedWhere: any = { restaurant_id: restaurantA.id }; // token/env-derived
+    const simulatedWhere: any = { restaurant_id: restaurantA.id }; // slug-resolved
     // Client tries to override with their own restaurant_id:
     if (clientSuppliedId === 'restaurant_id' || clientSuppliedId.startsWith('restaurant_id')) {
       // This is the blocked path — client restaurant_id would be ignored.
     }
-    // The handler always uses process.env.RESTAURANT_ID, never req.query.
+    // The handler always resolves restaurant from the signed slug credential, never req.query.
 
     const cats = await prisma.menu_categories.findMany({
       where: simulatedWhere,

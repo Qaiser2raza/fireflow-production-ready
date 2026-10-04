@@ -79,9 +79,9 @@ export const EXEMPT_ROUTES: RouteClassification[] = [
    // hardened per Task 04-4 (UUID guard, status-only response, rate limited) rather
    // than authenticated. qr-pending/qr-approve/qr-reject require auth and are NOT
    // here — they are behind the middleware like every other cashier action.
-   { pattern: '/api/orders/qr', class: 'PUBLIC_QR', reason: 'unauthenticated public QR order submission; hardened with qrOrderLimiter' },
-   { pattern: '/api/orders/qr-status', class: 'PUBLIC_QR', reason: 'unauthenticated public QR status polling; hardened per Task 04-4 with UUID guard + qrStatusLimiter' },
-   { pattern: '/api/menu_categories', class: 'PUBLIC_QR', reason: 'public QR menu read (tenant from query), rate-limited per Task 04-4' },
+   { pattern: '/api/orders/qr', class: 'PUBLIC_QR', reason: 'unauthenticated public QR order submission; tenant resolved from signed slug credential (Task 06), hardened with qrOrderLimiter' },
+   { pattern: '/api/orders/qr-status', class: 'PUBLIC_QR', reason: 'unauthenticated public QR status polling; tenant scoped via signed slug credential (Task 06), UUID guard + qrStatusLimiter' },
+   { pattern: '/api/menu_categories', class: 'PUBLIC_QR', reason: 'public QR menu read; tenant resolved from signed slug credential (Task 06) replacing RESTAURANT_ID env, rate-limited' },
   { pattern: '/api/pairing/verify', class: 'SUPPORT', reason: 'device pairing proves possession of a code, not a session; a blocked tenant must be able to re-pair' },
   { pattern: '/api/fiscal-connector', class: 'PLATFORM', reason: 'regional provider connector credential, not a tenant session' },
   { pattern: '/api/restaurants', method: 'POST', class: 'PLATFORM', reason: 'platform-audience restaurant provisioning (platformAuthMiddleware)' },

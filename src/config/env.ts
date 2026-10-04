@@ -4,6 +4,7 @@
  */
 
 import { z } from 'zod';
+import crypto from 'crypto';
 
 const envSchema = z.object({
   // ==========================================
@@ -85,6 +86,13 @@ const envSchema = z.object({
   EMAIL_MAX_BACKOFF_SEC: z.string().regex(/^\d+$/, 'EMAIL_MAX_BACKOFF_SEC must be a number').default('3600'),
   // HMAC key for recipient_hash in audit logs (server-side only, never logged)
   AUDIT_HMAC_KEY: z.string().optional(),
+  // ──────────────────────────────────────────────────────────────
+  // QR table signature (Task 06)
+  // ──────────────────────────────────────────────────────────────
+  // Shared HMAC secret used to sign/verify table QR credentials.
+  // In production this must be set explicitly. In dev/test a random
+  // default is generated so signing/verification is exercised.
+  QR_TABLE_SECRET: z.string().optional(),
 });
 
 export type EnvConfig = z.infer<typeof envSchema>;
@@ -165,6 +173,12 @@ export function validateEnv(): EnvConfig {
       if (!finalConfig.AUDIT_HMAC_KEY) {
         throw new Error(
           'AUDIT_HMAC_KEY is required in production (Commit 3 email delivery + audit HMAC).'
+        );
+      }
+      // QR_TABLE_SECRET is required in production for secure QR tenant routing.
+      if (!finalConfig.QR_TABLE_SECRET) {
+        throw new Error(
+          'QR_TABLE_SECRET is required in production for secure QR tenant routing (Task 06).'
         );
       }
     }
@@ -261,4 +275,32 @@ export const getAuditHmacKey = (): string => {
     throw new Error('AUDIT_HMAC_KEY is not configured');
   }
   return config.AUDIT_HMAC_KEY;
+};
+
+// ── QR table signature (Task 06) ──────────────────────────────────
+
+let _qrTableSecret: string | null = null;
+
+/**
+ * Returns the server-side QR table signature secret.
+ * In production, `QR_TABLE_SECRET` must be set explicitly.
+ * In dev/test, a random secret is generated on first call so that
+ * signing/verification is functional but non-deterministic across restarts.
+ */
+export const getQrTableSecret = (): string => {
+  if (config.QR_TABLE_SECRET) {
+    return config.QR_TABLE_SECRET;
+  }
+
+  if (config.NODE_ENV === 'production') {
+    throw new Error(
+      'QR_TABLE_SECRET is required in production for secure QR tenant routing.'
+    );
+  }
+
+  // Dev/test: generate a random secret per process.
+  if (!_qrTableSecret) {
+    _qrTableSecret = crypto.randomBytes(32).toString('hex');
+  }
+  return _qrTableSecret;
 };

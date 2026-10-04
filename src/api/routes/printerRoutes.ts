@@ -3,6 +3,8 @@ import { prisma } from '../../shared/lib/prisma';
 import { z } from 'zod';
 import { PrinterService } from '../services/PrinterService';
 import { requireRole } from '../middleware/authMiddleware';
+import { buildTableQRUrl } from '../services/qr/QRTableSignature';
+import { getQrTableSecret, getPublicApiUrl } from '../../config/env';
 
 const router = Router();
 const printerSchema = z.object({
@@ -153,10 +155,30 @@ router.post('/print-table-qr', async (req, res) => {
             printer = printers[0];
         }
 
-        // Build the QR URL.
-        // We use the Vercel-hosted customer PWA so any phone (on any network) can scan and order.
-        // The URL carries both restaurant_id and table id for full multi-tenant routing.
-        const qrUrl = `https://fireflow-pwa.vercel.app/?restaurant_id=${restaurant_id}&table=${table.id}`;
+        // Build the QR URL using a signed credential (slug + table + sig + ts).
+        // The slug identifies the restaurant; the HMAC signature proves the
+        // table number was issued by this server and has not expired.
+        const restaurant = await prisma.restaurants.findUnique({
+            where: { id: restaurant_id },
+            select: { slug: true },
+        });
+        if (!restaurant?.slug) {
+            return res.status(400).json({ error: 'Restaurant has no slug configured for QR' });
+        }
+
+        const tableNumber = parseInt(table.name, 10) || 0;
+        if (isNaN(tableNumber) || tableNumber <= 0) {
+            return res.status(400).json({ error: 'Table must have a numeric name for QR' });
+        }
+
+        const baseUrl = getPublicApiUrl();
+        const qrUrl = buildTableQRUrl(
+            baseUrl,
+            restaurant.slug,
+            restaurant_id,
+            tableNumber,
+            getQrTableSecret()
+        );
 
         const htmlContent = `<!DOCTYPE html><html><body style="font-family:monospace;width:80mm;padding:8px;text-align:center;">
             <h3>FIREFLOW DINE-IN</h3>

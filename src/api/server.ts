@@ -54,6 +54,7 @@ import { resolveProviderLines, isProviderMediated } from './services/payment/Set
 import { LicenseService } from './services/licensing/LicenseService';
 import { qrOrderBridge } from './services/qr/QROrderBridge';
 import { syncMenuToCloud } from './services/qr/MenuSync';
+import { verifyQRRequest } from './services/qr/QRTableSignature';
 import { EventBus, DomainEvent } from '../shared/lib/EventBus';
 import { OutboxReader } from './services/OutboxReader';
 import { IntegrationDispatcher } from './services/integration/IntegrationDispatcher';
@@ -4015,15 +4016,28 @@ app.delete('/api/menu_items', authMiddleware, tenantAccessMiddleware, async (req
 
 // Categories
 app.get('/api/menu_categories', qrMenuLimiter, async (req, res) => {
-    // Tenant comes from RESTAURANT_ID env (same as POST /api/orders/qr),
-    // NOT from a client-supplied query parameter. A public QR surface must
-    // not let a caller read another restaurant's menu by guessing the UUID.
-    const restaurant_id = process.env.RESTAURANT_ID;
+    // Task 06: tenant is resolved from the QR credential (slug + sig + ts),
+    // replacing the old RESTAURANT_ID env var. The signature verifies
+    // that the request is tied to a legitimate printed QR code.
+    const { slug, sig, ts } = req.query;
     const { format } = req.query;
-    if (!restaurant_id) return res.status(400).json({ error: 'No local restaurant configured' });
+
+    const verified = await verifyQRRequest(
+        slug as string | undefined,
+        undefined, // no table needed for menu read
+        sig as string | undefined,
+        ts as string | undefined
+    );
+
+    if (!verified.valid) {
+        return res.status(404).json({ error: 'Restaurant not found' });
+    }
+
+    const restaurantId = verified.restaurantId;
+
     try {
         const cats = await prisma.menu_categories.findMany({
-            where: { restaurant_id: String(restaurant_id) },
+            where: { restaurant_id: restaurantId },
             select: {
                 id: true,
                 name: true,
@@ -5350,22 +5364,47 @@ server.listen(PORT, '0.0.0.0', async () => {
  * Task 04-4: this is unauthenticated by design (a guest polls it with the id they
  * were given), so it is hardened rather than authenticated:
  *  - the id must be a v4 UUID, so it cannot be enumerated
- *  - ONLY `status` is returned. The previous version echoed
- *    `cancellation_reason`, which is free-text staff input.
- *  - an unknown id and an id belonging to another tenant produce the IDENTICAL
- *    response, so the endpoint is not an existence oracle for tenant data.
+ *  - ONLY `status` is returned.
+ *
+ * Task 06: the QR credential (slug + sig + ts) is verified and the order is
+ * scoped to the resolved restaurant. A UUID from another tenant produces the
+ * identical NOT_FOUND response.
  */
 app.get('/api/orders/qr-status/:orderId', qrStatusLimiter, async (req, res) => {
     const { orderId } = req.params;
     if (typeof orderId !== 'string' || !UUID_PATTERN.test(orderId)) {
         return res.status(404).json({ status: 'NOT_FOUND' });
     }
+
+    const { slug, sig, ts } = req.query;
+
     try {
+        // Resolve tenant from the QR credential. The signature verifies
+        // the table credential; we use the restaurant it resolves to
+        // scope the order lookup.
+        const verified = await verifyQRRequest(
+            slug as string | undefined,
+            undefined, // no table needed for status
+            sig as string | undefined,
+            ts as string | undefined
+        );
+
+        if (!verified.valid) {
+            // Return NOT_FOUND (not 403) to avoid leaking tenant existence
+            return res.status(404).json({ status: 'NOT_FOUND' });
+        }
+
+        const restaurantId = verified.restaurantId;
+
         const order = await prisma.orders.findUnique({
-            where: { id: orderId },
+            where: { id: orderId, restaurant_id: restaurantId },
             select: { status: true }
         });
-        if (!order) return res.status(404).json({ status: 'NOT_FOUND' });
+
+        // Fail closed: unknown order OR order belongs to another tenant
+        if (!order) {
+            return res.status(404).json({ status: 'NOT_FOUND' });
+        }
 
         let message = '';
         if (order.status === 'PENDING_APPROVAL') message = 'Waiting for cashier approval...';
@@ -5379,63 +5418,64 @@ app.get('/api/orders/qr-status/:orderId', qrStatusLimiter, async (req, res) => {
         console.error('[QR STATUS] lookup failed:', e.message);
         res.status(500).json({ status: 'UNAVAILABLE' });
     }
-});
 
+});
 /**
  * POST /api/orders/qr
- * Public endpoint for the local PWA to submit QR orders directly
+ * Public endpoint for QR order submission.
+ *
+ * Task 06: tenant and table are derived from a signed QR credential
+ * (slug + table + sig + ts), NOT from RESTAURANT_ID env or client-supplied
+ * restaurant_id. Prices are recomputed server-side — client-supplied
+ * unit_price/total/subtotal are ignored.
  */
 app.post('/api/orders/qr', qrOrderLimiter, async (req, res) => {
     try {
-        const { tableId, items, total, customerName } = req.body;
-        
-        if (!tableId || !items || !Array.isArray(items)) {
-            return res.status(400).json({ error: 'tableId and items array are required' });
+        const { slug, table, sig, ts, items, customerName } = req.body;
+
+        // Verify the QR credential: resolves restaurant by slug, verifies
+        // the HMAC signature, and validates the table belongs to that restaurant.
+        const verified = await verifyQRRequest(slug, table, sig, ts);
+        if (!verified.valid) {
+            return res.status(403).json({ error: verified.reason });
         }
 
-        const mappedItems = items.map((i: any) => ({
-            menu_item_id: i.id,
-            name: i.name,
-            quantity: i.quantity,
-            unit_price: i.price
-        }));
+        const { restaurantId, table: resolvedTable } = verified;
 
-        let orderData: any = {
-            table_id: tableId,
-            items: mappedItems,
-            subtotal: total,
-            customer_name: customerName
+        if (!items || !Array.isArray(items)) {
+            return res.status(400).json({ error: 'items array is required' });
+        }
+
+        // Build IncomingQROrder with verified tenant + table.
+        // Client-supplied restaurant_id, tableId, and total are deliberately
+        // dropped — they are not trusted.
+        const orderData: any = {
+            restaurant_id: restaurantId,
+            table_id: resolvedTable.tableId,
+            table_number: resolvedTable.tableNumber,
+            table_label: resolvedTable.tableLabel,
+            sig_verified: true,
+            items: items.map((i: any) => ({
+                menu_item_id: i.id,
+                name: i.name,
+                quantity: i.quantity,
+                unit_price: i.price,
+            })),
+            subtotal: 0, // will be recomputed by the bridge
+            customer_name: customerName,
         };
-        
-        // Ensure restaurant_id is set.
-        // PRIORITY: Use the RESTAURANT_ID from .env (written by FireFlow Activation)
-        // This guarantees the order is saved under the same tenant the cashier is viewing.
-        // Fallback to findFirst() only if the env variable is not set.
-        const envRestaurantId = process.env.RESTAURANT_ID;
-        let resolvedRestaurantId: string | null = envRestaurantId || null;
-
-        if (!resolvedRestaurantId) {
-            const firstRestaurant = await prisma.restaurants.findFirst({ select: { id: true } });
-            resolvedRestaurantId = firstRestaurant?.id || null;
-        }
-
-        if (!resolvedRestaurantId) {
-            return res.status(400).json({ error: 'No local restaurant configured' });
-        }
-        orderData.restaurant_id = resolvedRestaurantId;
-
 
         const localOrder = await qrOrderBridge.createLocalQROrder(orderData);
 
         // Register the order into AppContext state so the later approval UPDATE can merge correctly
-        io.to(`restaurant:${orderData.restaurant_id}`).emit('db_change', {
+        io.to(`restaurant:${restaurantId}`).emit('db_change', {
             table: 'orders',
             eventType: 'INSERT',
             data: localOrder
         });
 
         // Also notify the QR approval queue panel specifically
-        io.to(`restaurant:${orderData.restaurant_id}`).emit('qr_new_order', {
+        io.to(`restaurant:${restaurantId}`).emit('qr_new_order', {
             id: localOrder.id,
             restaurant_id: localOrder.restaurant_id,
             table_number: localOrder.tables?.name ? Number(localOrder.tables.name) : undefined,
@@ -5482,6 +5522,10 @@ app.post('/api/orders/qr-approve', authMiddleware, tenantAccessMiddleware, async
             return res.status(404).json({ error: 'QR order not found or already processed.' });
         }
 
+        // Task 06: prevent cross-tenant approve/reject.
+        if (pending.restaurant_id !== restaurantId) {
+            return res.status(403).json({ error: 'Order does not belong to your restaurant.' });
+        }
         // 1. Resolve table_id using multiple strategies
         let resolvedTableId: string | null = table_id || pending.table_id;
 
@@ -5698,6 +5742,11 @@ app.post('/api/orders/qr-reject', authMiddleware, tenantAccessMiddleware, async 
 
         if (!pending || pending.status !== 'PENDING_APPROVAL' || pending.type !== 'QR') {
             return res.status(404).json({ error: 'QR order not found or already processed.' });
+        }
+
+        // Task 06: prevent cross-tenant reject.
+        if (pending.restaurant_id !== restaurantId) {
+            return res.status(403).json({ error: 'Order does not belong to your restaurant.' });
         }
 
         // Mark as CANCELLED
