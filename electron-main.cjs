@@ -341,25 +341,29 @@ function createWindow() {
 }
 
 function startServer() {
-    const isWindows = process.platform === 'win32';
-    const cmd = isWindows ? 'npm.cmd' : 'npm';
+    const nodeEnv = process.env.NODE_ENV === 'development' ? 'development' : 'production';
 
-    if (process.env.NODE_ENV === 'development') {
-        console.log('Starting server in DEVELOPMENT mode (spawn)');
-        serverProcess = spawn(cmd, ['run', 'server'], {
-            env: { ...process.env, NODE_ENV: 'development' },
+    // TD-20: Both development and production run the TypeScript source directly
+    // via `tsx` (Node.js --import tsx). This replaces the stale checked-in
+    // `server.cjs` artifact which predates Tasks 04/05/06 and could not be
+    // regenerated (scripts/build-backend.js was missing, esbuild cannot compile
+    // top-level await to CJS, and native modules like bcrypt must not be bundled).
+    //
+    // Using process.execPath (Electron's bundled Node.js) avoids requiring npm
+    // on the user's machine. cwd is set to __dirname so the tsx loader resolves
+    // from the application's node_modules.
+    const serverScript = path.join(__dirname, 'src', 'api', 'server.ts');
+
+    console.log(`Starting server in ${nodeEnv.toUpperCase()} mode (tsx)`);
+    serverProcess = spawn(
+        process.execPath,
+        ['--import', 'tsx', serverScript],
+        {
+            env: { ...process.env, NODE_ENV: nodeEnv },
             stdio: 'inherit',
-            shell: true
-        });
-    } else {
-        console.log('Starting server in PRODUCTION mode (spawn)');
-        // In production, execute the bundled server directly
-        serverProcess = spawn('node', ['server.cjs'], {
-            env: { ...process.env, NODE_ENV: 'production' },
-            stdio: 'inherit',
-            shell: true
-        });
-    }
+            cwd: __dirname,
+        }
+    );
 }
 
 async function waitForServer() {

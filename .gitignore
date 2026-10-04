@@ -50,6 +50,7 @@ tmp/
 !electron-main.cjs
 !preload.cjs
 !server.cjs
+!scripts/build-backend.js
 !postcss.config.js
 !tailwind.config.js
 !vite.config.ts
@@ -87,3 +88,4 @@ implementation_plan.md
 !scripts/probe-cloud-lockdown.cjs
 !scripts/td12-functional-smokes.cjs
 !scripts/o2-baseline.cjs
+!scripts/copy-prisma-client.cjs
