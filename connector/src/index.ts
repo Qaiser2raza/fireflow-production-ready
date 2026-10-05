@@ -4,7 +4,7 @@ import { FbrFiscalProvider } from './fiscal/fbr';
 import { ProviderIssueRequest, RegionalFiscalResult } from './fiscal/provider';
 
 const app = express();
-const PORT = process.env.PORT || 3001;
+const PORT = process.env.PORT || 3002;
 
 app.use(express.json());
 

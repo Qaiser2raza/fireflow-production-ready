@@ -51,12 +51,12 @@ export interface QROrderItem {
 // ─── Bridge Class ────────────────────────────────────────────────────────────
 
 class QROrderBridge extends EventEmitter {
-    private restaurantId: string | null = null;
+    private restaurantIds: Set<string> = new Set();
     private syncQueue: IncomingQROrder[] = [];
     private syncInterval: NodeJS.Timeout | null = null;
     private reconnectInterval: NodeJS.Timeout | null = null;
     private queueFilePath: string;
-    private realtimeSubscription: any = null;
+    private realtimeSubscriptions: Map<string, any> = new Map();
 
     constructor() {
         super();
@@ -64,27 +64,33 @@ class QROrderBridge extends EventEmitter {
         this.loadQueueFromDisk();
     }
 
-    start(restaurantId: string): void {
-        this.restaurantId = restaurantId;
-        
-        // Start background sync interval (processes offline queue every 10s)
-        if (!this.syncInterval) {
-            this.syncInterval = setInterval(() => this.processSyncQueue(), 10000);
-        }
-        
-        // Subscribe to Cloud Realtime
-        if (this.isConnectedToCloud()) {
-            this.subscribeToCloudRealtime();
+    start(restaurants: string | string[]): void {
+        const ids = Array.isArray(restaurants) ? restaurants : [restaurants];
+        for (const restaurantId of ids) {
+            if (this.restaurantIds.has(restaurantId)) continue;
+            this.restaurantIds.add(restaurantId);
 
-            // ── Reconnect heartbeat ──────────────────────────────────────────
-            // Supabase pausing/restoring silently kills the Realtime channel.
-            // Every 60s we check the channel state and re-subscribe if dead.
-            if (!this.reconnectInterval) {
-                this.reconnectInterval = setInterval(() => this.checkAndReconnect(), 60_000);
+            // Start background sync interval (processes offline queue every 10s)
+            if (!this.syncInterval) {
+                this.syncInterval = setInterval(() => this.processSyncQueue(), 10000);
             }
+
+            // Subscribe to Cloud Realtime for this restaurant
+            if (this.isConnectedToCloud()) {
+                this.subscribeToCloudRealtime(restaurantId);
+
+                // Reconnect heartbeat
+                if (!this.reconnectInterval) {
+                    this.reconnectInterval = setInterval(() => this.checkAndReconnect(), 60_000);
+                }
+            }
+
+            console.log(`[QR BRIDGE] Async cloud sync queue initialized for restaurant ${restaurantId}.`);
         }
-        
-        console.log('[QR BRIDGE] Async cloud sync queue initialized.');
+    }
+
+    getRestaurantIds(): string[] {
+        return Array.from(this.restaurantIds);
     }
 
     /**
@@ -94,50 +100,49 @@ class QROrderBridge extends EventEmitter {
     private checkAndReconnect(): void {
         if (!this.isConnectedToCloud()) return;
 
-        const state = this.realtimeSubscription?.state ?? 'CLOSED';
-        if (state !== 'joined' && state !== 'joining') {
-            console.warn(`[QR BRIDGE] ⚠️ Realtime channel state is "${state}" — reconnecting...`);
-            this.resubscribe();
+        for (const restaurantId of this.restaurantIds) {
+            const sub = this.realtimeSubscriptions.get(restaurantId);
+            const state = sub?.state ?? 'CLOSED';
+            if (state !== 'joined' && state !== 'joining') {
+                console.warn(`[QR BRIDGE] ⚠️ Realtime channel for restaurant ${restaurantId} is "${state}" — reconnecting...`);
+                this.resubscribe(restaurantId);
+            }
         }
     }
 
-    /**
-     * Tears down the existing Supabase subscription and creates a fresh one.
-     * Safe to call at any time — handles a null/dead subscription gracefully.
-     */
-    private resubscribe(): void {
+    private resubscribe(restaurantId: string): void {
         try {
-            if (this.realtimeSubscription) {
-                this.realtimeSubscription.unsubscribe();
-                this.realtimeSubscription = null;
+            const existing = this.realtimeSubscriptions.get(restaurantId);
+            if (existing) {
+                existing.unsubscribe();
+                this.realtimeSubscriptions.delete(restaurantId);
             }
         } catch (_) { /* ignore teardown errors */ }
-        this.subscribeToCloudRealtime();
-        console.log('[QR BRIDGE] 🔄 Realtime channel re-subscribed.');
+        this.subscribeToCloudRealtime(restaurantId);
+        console.log(`[QR BRIDGE] 🔄 Realtime channel re-subscribed for restaurant ${restaurantId}.`);
     }
 
-    private subscribeToCloudRealtime() {
+    private subscribeToCloudRealtime(restaurantId: string) {
         const supabaseUrl = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL;
         const supabaseKey = process.env.SUPABASE_SERVICE_KEY;
         if (!supabaseUrl || !supabaseKey) return;
 
         const supabase = createClient(supabaseUrl, supabaseKey);
         
-        this.realtimeSubscription = supabase
-            .channel(`qr_orders_${this.restaurantId}`)
+        const subscription = supabase
+            .channel(`qr_orders_${restaurantId}`)
             .on(
                 'postgres_changes',
                 {
                     event: 'INSERT',
                     schema: 'public',
                     table: 'qr_orders_queue',
-                    filter: `restaurant_id=eq.${this.restaurantId}`
+                    filter: `restaurant_id=eq.${restaurantId}`
                 },
                 async (payload) => {
-                    console.log('[QR BRIDGE] ☁️ Received realtime order from cloud:', payload.new.id);
+                    console.log(`[QR BRIDGE] ☁️ Received realtime order from cloud for restaurant ${restaurantId}:`, payload.new.id);
                     try {
                         const cloudOrder = payload.new;
-                        // Transform cloud payload to IncomingQROrder
                         const orderData: IncomingQROrder = {
                             id: cloudOrder.id,
                             restaurant_id: cloudOrder.restaurant_id,
@@ -149,7 +154,6 @@ class QROrderBridge extends EventEmitter {
                             customer_name: cloudOrder.customer_name
                         };
                         
-                        // Create locally, skipping outbound sync
                         const localOrder = await this.createLocalQROrder(orderData, true);
                         this.emit('new_order', localOrder);
                         
@@ -160,7 +164,8 @@ class QROrderBridge extends EventEmitter {
             )
             .subscribe();
             
-        console.log('[QR BRIDGE] Subscribed to Supabase Realtime for incoming cloud orders.');
+        this.realtimeSubscriptions.set(restaurantId, subscription);
+        console.log(`[QR BRIDGE] Subscribed to Supabase Realtime for restaurant ${restaurantId}.`);
     }
 
     stop(): void {
@@ -172,10 +177,13 @@ class QROrderBridge extends EventEmitter {
             clearInterval(this.reconnectInterval);
             this.reconnectInterval = null;
         }
-        if (this.realtimeSubscription) {
-            this.realtimeSubscription.unsubscribe();
-            this.realtimeSubscription = null;
+        for (const subscription of this.realtimeSubscriptions.values()) {
+            try {
+                subscription.unsubscribe();
+            } catch (_) { /* ignore */ }
         }
+        this.realtimeSubscriptions.clear();
+        this.restaurantIds.clear();
         this.saveQueueToDisk();
         console.log('[QR BRIDGE] Stopped.');
     }
@@ -185,8 +193,9 @@ class QROrderBridge extends EventEmitter {
     }
 
     async createLocalQROrder(orderData: IncomingQROrder, skipCloudSync = false): Promise<any> {
-        if (!this.restaurantId) {
-            throw new Error('QR Order Bridge not initialized with a restaurant ID.');
+        const restaurantId = orderData.restaurant_id;
+        if (!restaurantId) {
+            throw new Error('QR Order Bridge: orderData.restaurant_id is required.');
         }
 
         // Use the cloud order ID if provided, otherwise generate local
@@ -200,7 +209,7 @@ class QROrderBridge extends EventEmitter {
                 const menuItem = await prisma.menu_items.findFirst({
                     where: {
                         id: item.menu_item_id,
-                        restaurant_id: this.restaurantId,
+                        restaurant_id: restaurantId,
                         is_available: true,
                     },
                     select: { id: true, price: true, name: true },
@@ -257,7 +266,7 @@ class QROrderBridge extends EventEmitter {
         // Strategy 3: look up by numeric table_number name
         if (!resolvedTableId && orderData.table_number && orderData.table_number > 0) {
             const table = await prisma.tables.findFirst({
-                where: { restaurant_id: this.restaurantId, name: String(orderData.table_number) }
+                where: { restaurant_id: restaurantId, name: String(orderData.table_number) }
             });
             if (table) {
                 resolvedTableId = table.id;
@@ -269,7 +278,7 @@ class QROrderBridge extends EventEmitter {
         const order = await prisma.orders.create({
             data: {
                 id: localOrderId,
-                restaurant_id: this.restaurantId,
+                restaurant_id: restaurantId,
                 total: computedSubtotal,
                 type: 'QR', // Requires schema update
                 status: 'PENDING_APPROVAL', // Requires schema update
@@ -322,7 +331,7 @@ class QROrderBridge extends EventEmitter {
 
                 const { error } = await supabase.from('qr_orders_queue').insert({
                     id: order.id,
-                    restaurant_id: this.restaurantId,
+                    restaurant_id: order.restaurant_id,
                     table_number: order.table_number || 0,
                     items: order.items,
                     subtotal: order.subtotal,

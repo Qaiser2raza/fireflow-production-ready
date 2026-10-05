@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { useRestaurant, formatCurrency } from '../../client/RestaurantContext';
-import { getPaymentHistory, getSubscriptionStatus, isClientCloudEnabled } from '../../shared/lib/cloudClient';
+import { getPaymentHistory, isClientCloudEnabled } from '../../shared/lib/cloudClient';
 import {
   CreditCard,
   Clock,
@@ -29,7 +29,6 @@ interface PaymentRecord {
 export const BillingView: React.FC = () => {
   const { currentRestaurant, daysUntilExpiry } = useRestaurant();
   const [paymentHistory, setPaymentHistory] = useState<PaymentRecord[]>([]);
-  const [cloudStatus, setCloudStatus] = useState<'trial' | 'active' | 'expired' | null>(null);
   const [loading, setLoading] = useState(true);
   const [showPaymentModal, setShowPaymentModal] = useState(false);
 
@@ -38,23 +37,13 @@ export const BillingView: React.FC = () => {
 
     const loadBillingData = async () => {
       setLoading(true);
-      try {
-        // F-V14 (b): the server decides whether cloud SaaS queries run. When
-        // disabled (local/offline posture), skip the round-trips entirely and
-        // fall straight through to local subscription state — identical
-        // rendered output to the old error-path fallback, minus the noise.
+       try {
         const cloudOn = await isClientCloudEnabled();
         if (cloudOn) {
           // Fetch payment history
           const historyResult = await getPaymentHistory(currentRestaurant.id);
           if (historyResult.data) {
             setPaymentHistory(historyResult.data);
-          }
-
-          // Fetch subscription status
-          const statusResult = await getSubscriptionStatus(currentRestaurant.id);
-          if (statusResult.data?.status) {
-            setCloudStatus(statusResult.data.status);
           }
         }
       } catch (err) {
@@ -71,7 +60,9 @@ export const BillingView: React.FC = () => {
     return <div className="h-screen w-screen bg-slate-950 flex items-center justify-center text-slate-400">No restaurant data</div>;
   }
 
-  const statusDisplay = cloudStatus || currentRestaurant.subscriptionStatus;
+  // PostgreSQL is the source of truth for subscription status;
+  // getTenantAccess derives access from restaurants.subscription_status + dates.
+  const statusDisplay = currentRestaurant.subscriptionStatus;
 
   return (
     <div className="h-screen w-screen bg-slate-950 flex flex-col overflow-hidden text-slate-200">

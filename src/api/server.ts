@@ -195,7 +195,7 @@ hmacAuth.registerKey({
   createdAt: new Date(),
 });
 
-const fiscalConnectorUrl = process.env.FISCAL_CONNECTOR_URL || 'http://localhost:3001';
+const fiscalConnectorUrl = process.env.FISCAL_CONNECTOR_URL || 'http://localhost:3002';
 const fiscalHttpConnector = new FiscalHttpConnector(fiscalConnectorUrl, hmacAuth, 'fireflow-fiscal-pk-dev');
 integrationRegistry.register(fiscalHttpConnector);
 
@@ -5311,11 +5311,11 @@ server.listen(PORT, '0.0.0.0', async () => {
 
     // QR Order Bridge (Async Background Sync)
     try {
-        const firstRestaurant = await prisma.restaurants.findFirst({
+        const allRestaurants = await prisma.restaurants.findMany({
             select: { id: true }
         });
-        if (firstRestaurant) {
-            qrOrderBridge.start(firstRestaurant.id);
+        if (allRestaurants.length > 0) {
+            qrOrderBridge.start(allRestaurants.map(r => r.id));
             
             // Listen for incoming cloud orders
             qrOrderBridge.on('new_order', (localOrder) => {
@@ -5339,8 +5339,10 @@ server.listen(PORT, '0.0.0.0', async () => {
                 });
             });
             
-            // Sync menu to cloud on startup
-            syncMenuToCloud(firstRestaurant.id).catch(console.error);
+            // Sync menu to cloud on startup (for each restaurant)
+            for (const r of allRestaurants) {
+                syncMenuToCloud(r.id).catch(console.error);
+            }
         }
     } catch (bridgeErr: any) {
         console.warn('[QR BRIDGE] Could not auto-start bridge:', bridgeErr.message);
