@@ -112,7 +112,7 @@ export async function fetchWithAuth(
     } else {
       delete attemptHeaders['Authorization'];
     }
-    return fetch(url, { ...options, headers: attemptHeaders });
+    return fetch(url, { ...options, credentials: 'include', headers: attemptHeaders });
   };
 
   let response = await send(token);

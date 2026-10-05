@@ -9,7 +9,7 @@ import rateLimit from 'express-rate-limit';
 import bcrypt from 'bcrypt';
 import crypto from 'crypto';
 import { logger, LogLevel, requestLoggerMiddleware } from '../shared/lib/logger';
-import { config, isCloudEnabled } from '../config/env';
+import { config, isCloudEnabled, getAllowedOrigins } from '../config/env';
 import { initializeSentry, setupGlobalErrorHandlers } from '../monitoring/errorTracking';
 import HealthMonitor from '../monitoring/HealthMonitor';
 
@@ -80,8 +80,10 @@ import {
     cleanupExpiredCodes,
     revokeDevice,
     approveDevice,
+    claimDeviceCredential,
     getPairedDevice
 } from './services/pairing/PairingService';
+import { issueDeviceCookie } from './middleware/deviceAuthMiddleware';
 import { deviceAuthMiddleware } from './middleware/deviceAuthMiddleware';
 import {
     seatPartyWithCapacityCheck,
@@ -137,7 +139,7 @@ function idempotencyKeyNormalizer(email: string): string {
 
 const app = express();
 const server = http.createServer(app);
-const io = new Server(server, { cors: { origin: "*" } });
+const io = new Server(server, { cors: { origin: getAllowedOrigins(), credentials: true } });
 app.set('io', io);
 
 // M035 Phase 2: Instantiate AuthController with dependency injection
@@ -371,7 +373,19 @@ io.on('connection', async (socket) => {
 // ==========================================
 // 🚨 CRITICAL MIDDLEWARE (MUST BE AT TOP) 🚨
 // ==========================================
-app.use(cors());
+// CORS with credential support: allows httpOnly cookies (ff_device, owner session)
+// to be sent in browser cross-origin requests. Origins are allow-listed via
+// ALLOWED_ORIGINS env var; same-origin and localhost development are always allowed.
+const allowedOrigins = getAllowedOrigins();
+app.use(cors({
+    origin: (origin, callback) => {
+        // Allow requests with no Origin (mobile apps, curl, Postman, same-origin)
+        if (!origin) return callback(null, true);
+        if (allowedOrigins.includes(origin)) return callback(null, true);
+        return callback(new Error('Not allowed by CORS'));
+    },
+    credentials: true
+}));
 app.use(express.json());
 
 // Enterprise logging middleware
@@ -4850,38 +4864,28 @@ app.post('/api/pairing/generate', authMiddleware, tenantAccessMiddleware, pairin
  * POST /api/pairing/verify
  * Verify a pairing code and register a device as PENDING.
  *
- * Task 07b: This endpoint now requires authentication. A pairing code identifies
- * a pending request — it does not itself grant tenant access. Cross-tenant
- * discovery is rejected: restaurantId is derived from the authenticated session.
+ * Task 07c: This endpoint no longer requires staff authentication. The pairing code
+ * itself is the shared secret that authorizes the verification attempt. The enrollee
+ * browser (not the manager browser) calls this endpoint.
  *
- * Auth: authMiddleware + tenantAccessMiddleware + pairingVerifyLimiter
+ * The route does NOT issue the permanent device credential. It creates the device as
+ * PENDING and returns a one-time bootstrap token. The enrollee uses this bootstrap
+ * token to claim the permanent credential via POST /api/pairing/devices/claim after
+ * a manager has approved the device.
+ *
  * Body:
+ * - codeId: String (UUID of the pairing code — from QR payload)
  * - code: String (6-char code user entered)
  * - deviceFingerprint: String (SHA-256 of userAgent + screen + timezone)
  * - deviceName: String (user-friendly name)
  * - userAgent: String
  * - platform: String (ios|android|linux|darwin|win32)
  */
-app.post('/api/pairing/verify', authMiddleware, tenantAccessMiddleware, pairingVerifyLimiter, async (req, res) => {
-    const { code, deviceFingerprint, deviceName, userAgent, platform } = req.body;
-    const restaurantId = req.restaurantId;
-    const staffId = req.staffId;
-    const role = req.role;
+app.post('/api/pairing/verify', pairingVerifyLimiter, async (req, res) => {
+    const { codeId, code, deviceFingerprint, deviceName, userAgent, platform } = req.body;
 
-    if (!restaurantId || !staffId) {
-        return res.status(401).json({ error: 'Authentication required' });
-    }
-
-    // Task 07b: Only manager/admin/owner may issue device credentials.
-    // A pairing code is a shared secret — any staff member who knows it can
-    // attempt verification, but only authorized staff should issue credentials
-    // that become trusted device auth tokens.
-    if (!['manager', 'admin', 'super_admin', 'owner'].includes(role || '')) {
-        return res.status(403).json({ error: 'Manager or admin role required to verify pairing codes' });
-    }
-
-    if (!code || !deviceFingerprint || !deviceName || !platform) {
-        return res.status(400).json({ error: 'Missing required pairing fields' });
+    if (!codeId || !code || !deviceFingerprint || !deviceName || !platform) {
+        return res.status(400).json({ error: 'Missing required pairing fields: codeId, code, deviceFingerprint, deviceName, platform' });
     }
 
     // Validate code format (should be 6 chars)
@@ -4890,32 +4894,33 @@ app.post('/api/pairing/verify', authMiddleware, tenantAccessMiddleware, pairingV
     }
 
     try {
-        // Task 07b: No cross-tenant search. The restaurant is derived from the
-        // authenticated session. The plaintext pairing_code column was dropped;
-        // we find the active code by bcrypt comparison against all codes in this restaurant.
-        const candidateCodes = await prisma.pairing_codes.findMany({
-            where: {
-                restaurant_id: restaurantId,
-                is_used: false,
-                expires_at: { gt: new Date() }
+        // Look up the pairing code by ID, deriving restaurantId from the code record itself.
+        // The pairing code is scoped to a restaurant — no client-supplied restaurantId
+        // can influence which tenant's device is created.
+        const pairingRecord = await prisma.pairing_codes.findUnique({
+            where: { id: codeId },
+            select: {
+                id: true,
+                restaurant_id: true,
+                hashed_code: true,
+                expires_at: true,
+                is_used: true,
+                attempt_count: true,
+                verified_fingerprint: true,
+                device_expiry_duration: true,
+                used_by: true,
             }
         });
 
-        let matchedCode = null;
-        for (const candidate of candidateCodes) {
-            if (candidate.hashed_code && await bcrypt.compare(code, candidate.hashed_code)) {
-                matchedCode = candidate;
-                break;
-            }
-        }
-
-        if (!matchedCode) {
+        if (!pairingRecord) {
             return res.status(404).json({ error: 'Pairing code not found, expired, or already used' });
         }
 
-        const { authToken, deviceId, deviceStatus } = await verifyPairingCode(
+        const restaurantId = pairingRecord.restaurant_id;
+
+        const { bootstrapToken, deviceId, deviceStatus } = await verifyPairingCode(
             restaurantId,
-            matchedCode.id,
+            pairingRecord.id,
             code,
             deviceFingerprint,
             deviceName,
@@ -4931,13 +4936,16 @@ app.post('/api/pairing/verify', authMiddleware, tenantAccessMiddleware, pairingV
             platform: platform
         });
 
+        // Return only the bootstrap token — NOT the permanent device credential.
+        // The enrollee stores this and uses it to claim the credential after
+        // a manager approves the device.
         res.json({
             success: true,
             device_id: deviceId,
             device_status: deviceStatus,
-            auth_token: authToken,
-            message: 'Device registered as PENDING. Awaiting manager approval.',
-            next_steps: 'Save the auth_token in an httpOnly cookie. Device requires manager approval before ACTIVE.'
+            bootstrap_token: bootstrapToken,
+            message: 'Device registered as PENDING. Awaiting manager approval, then claim your credential.',
+            next_steps: 'Wait for manager approval. Then POST /api/pairing/devices/claim with the bootstrap_token to receive your device cookie.'
         });
     } catch (error: any) {
         const errorMap: Record<string, number> = {
@@ -4993,6 +5001,61 @@ app.post('/api/pairing/devices/:deviceId/approve', authMiddleware, tenantAccessM
         };
         const statusCode = errorMap[error.message] || 500;
         res.status(statusCode).json({ error: error.message || 'Approval failed' });
+    }
+});
+
+/**
+ * POST /api/pairing/devices/:deviceId/claim
+ * Exchange a valid bootstrap token for the permanent device credential (httpOnly cookie).
+ *
+ * Task 07c: The enrollee (not the manager) calls this endpoint after the device
+ * has been approved (ACTIVE). The bootstrap token proves the enrollee is the browser
+ * that submitted the pairing code. The device_id alone is NOT sufficient.
+ *
+ * No staff auth required — the enrollee may not have a staff JWT.
+ * The bootstrap token is the sole credential.
+ *
+ * Body:
+ * - bootstrap_token: String (one-time token from POST /api/pairing/verify)
+ */
+app.post('/api/pairing/devices/:deviceId/claim', async (req, res) => {
+    const { deviceId } = req.params;
+    const { bootstrap_token } = req.body;
+
+    if (!bootstrap_token) {
+        return res.status(400).json({ error: 'bootstrap_token is required' });
+    }
+
+    try {
+        const { authToken, deviceId: claimedDeviceId, expiresAt } = await claimDeviceCredential(
+            deviceId,
+            bootstrap_token
+        );
+
+        // Set the httpOnly device cookie — the enrollee's browser receives it.
+        // The auth_token itself is never returned in the response body.
+        issueDeviceCookie(res, authToken, new Date(expiresAt));
+
+        // Notify the restaurant that the device has claimed its credential
+        io.to(`restaurant:${req.params.deviceId}`).emit('device_change', {
+            type: 'device_claimed',
+            device_id: claimedDeviceId
+        });
+
+        res.json({
+            success: true,
+            message: 'Device credential issued and stored in httpOnly cookie',
+        });
+    } catch (error: any) {
+        const errorMap: Record<string, number> = {
+            'DEVICE_NOT_FOUND': 404,
+            'DEVICE_NOT_ACTIVE': 409,
+            'BOOTSTRAP_ALREADY_CLAIMED': 409,
+            'BOOTSTRAP_EXPIRED': 410,
+            'INVALID_BOOTSTRAP_TOKEN': 401,
+        };
+        const statusCode = errorMap[error.message] || 500;
+        res.status(statusCode).json({ error: error.message || 'Claim failed' });
     }
 });
 

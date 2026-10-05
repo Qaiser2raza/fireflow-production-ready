@@ -92,7 +92,14 @@ const envSchema = z.object({
   // Shared HMAC secret used to sign/verify table QR credentials.
   // In production this must be set explicitly. In dev/test a random
   // default is generated so signing/verification is exercised.
-  QR_TABLE_SECRET: z.string().optional(),
+   QR_TABLE_SECRET: z.string().optional(),
+
+   // ──────────────────────────────────────────────────────────────
+   // CORS / Browser device auth (Task 07c)
+   // ──────────────────────────────────────────────────────────────
+   // Comma-separated list of allowed origins for credentialed cross-origin requests.
+   // In dev/test, defaults to localhost origins. In production, must be set explicitly.
+   ALLOWED_ORIGINS: z.string().optional(),
 });
 
 export type EnvConfig = z.infer<typeof envSchema>;
@@ -302,5 +309,27 @@ export const getQrTableSecret = (): string => {
   if (!_qrTableSecret) {
     _qrTableSecret = crypto.randomBytes(32).toString('hex');
   }
-  return _qrTableSecret;
+   return _qrTableSecret;
 };
+
+// ──────────────────────────────────────────────────────────────
+// CORS origins (Task 07c)
+// ──────────────────────────────────────────────────────────────
+// Returns the allow-list of origins for credentialed CORS requests.
+// In production, ALLOWED_ORIGINS must be set. In dev/test, localhost origins
+// are allowed so the Electron and local dev servers work without explicit config.
+const DEFAULT_DEV_ORIGINS = [
+  'http://localhost:3001',
+  'http://localhost:3002',
+  'http://localhost:3003',
+  'http://127.0.0.1:3001',
+  'http://127.0.0.1:3002',
+  'http://127.0.0.1:3003',
+];
+
+export function getAllowedOrigins(): string[] {
+  if (config.ALLOWED_ORIGINS) {
+    return config.ALLOWED_ORIGINS.split(',').map(o => o.trim()).filter(Boolean);
+  }
+  return DEFAULT_DEV_ORIGINS;
+}

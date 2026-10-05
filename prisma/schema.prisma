@@ -644,19 +644,21 @@ model registered_devices {
   device_fingerprint String         @db.VarChar(255)
   user_agent         String?
   platform           String?        @db.VarChar(50)
-  auth_token_hash    String         @db.VarChar(100)
-  is_active          Boolean        @default(true)
-  device_status      DeviceStatus   @default(PENDING)
-  device_external_id String         @unique @db.VarChar(255)
-  approved_by        String?        @db.Uuid
-  approved_at        DateTime?      @db.Timestamp(6)
-  revoked_at         DateTime?      @db.Timestamp(6)
-  revoked_by         String?        @db.Uuid
-  last_sync_at       DateTime?
-  pairing_code_id    String?        @db.Uuid
-  created_at         DateTime       @default(now()) @db.Timestamp(6)
-  updated_at         DateTime       @default(now()) @db.Timestamp(6)
-  expires_at         DateTime?
+   auth_token_hash       String?        @db.VarChar(100)
+   bootstrap_token_hash  String?        @db.VarChar(100)
+   bootstrap_expires_at  DateTime?      @db.Timestamp(6)
+   is_active             Boolean        @default(true)
+   device_status         DeviceStatus   @default(PENDING)
+   device_external_id    String         @unique @db.VarChar(255)
+   approved_by           String?        @db.Uuid
+   approved_at           DateTime?      @db.Timestamp(6)
+   revoked_at            DateTime?      @db.Timestamp(6)
+   revoked_by            String?        @db.Uuid
+   last_sync_at          DateTime?
+   pairing_code_id       String?        @db.Uuid
+   created_at            DateTime       @default(now()) @db.Timestamp(6)
+   updated_at            DateTime       @default(now()) @db.Timestamp(6)
+   expires_at            DateTime?
   station_id         String?        @db.Uuid
   pairing_codes      pairing_codes? @relation(fields: [pairing_code_id], references: [id])
   restaurants        restaurants    @relation(fields: [restaurant_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
@@ -664,13 +666,14 @@ model registered_devices {
   stations           stations?       @relation(fields: [station_id], references: [id])
   staff_devices      staff_devices[]
 
-  @@unique([restaurant_id, staff_id, device_fingerprint])
-  @@unique([restaurant_id, device_external_id])
-  @@index([is_active])
-  @@index([device_status])
-  @@index([restaurant_id])
-  @@index([staff_id])
-}
+   @@unique([restaurant_id, staff_id, device_fingerprint])
+   @@unique([restaurant_id, device_external_id])
+   @@index([is_active])
+   @@index([device_status])
+   @@index([restaurant_id])
+   @@index([staff_id])
+   @@index([bootstrap_token_hash])
+ }
 
 model shift_sessions {
   id              String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid

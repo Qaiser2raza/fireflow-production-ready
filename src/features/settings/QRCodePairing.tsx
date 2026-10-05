@@ -350,6 +350,26 @@ export const QRCodePairing: React.FC = () => {
                         <div className="space-y-6 mb-8">
                             <div className="flex gap-4">
                                 <div className="flex-shrink-0 w-8 h-8 bg-cyan-500/20 text-cyan-400 rounded-full flex items-center justify-center font-bold border border-cyan-500/30">
+                                    3
+                                </div>
+                                <div>
+                                    <h3 className="text-white font-semibold mb-1">Manager Approves</h3>
+                                    <p className="text-slate-400 text-sm">After scanning, the device appears as PENDING. Approve it on this screen to activate.</p>
+                                </div>
+                            </div>
+
+                            <div className="flex gap-4">
+                                <div className="flex-shrink-0 w-8 h-8 bg-green-500/20 text-green-400 rounded-full flex items-center justify-center font-bold border border-green-500/30">
+                                    4
+                                </div>
+                                <div>
+                                    <h3 className="text-white font-semibold mb-1">Device Activated</h3>
+                                    <p className="text-slate-400 text-sm">The enrollee's browser claims its credential via httpOnly cookie. No credential travels to the manager browser.</p>
+                                </div>
+                            </div>
+
+                            <div className="flex gap-4">
+                                <div className="flex-shrink-0 w-8 h-8 bg-cyan-500/20 text-cyan-400 rounded-full flex items-center justify-center font-bold border border-cyan-500/30">
                                     1
                                 </div>
                                 <div>

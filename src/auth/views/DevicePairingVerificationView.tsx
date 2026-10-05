@@ -63,27 +63,70 @@ function generateDeviceFingerprint(): DeviceFingerprint {
 }
 
 /**
- * Securely store auth token in Electron or browser context
- * 
- * Electron: Use electron-store with encryption
- * Browser: Use sessionStorage (cleared on tab close)
+ * Securely store the bootstrap token in Electron or browser context.
+ * The bootstrap token is short-lived and proves the enrollee is the browser
+ * that submitted the pairing code. It is exchanged for the permanent device
+ * credential (httpOnly cookie) via the /claim endpoint after manager approval.
  */
-async function storeAuthToken(token: string, deviceId: string): Promise<void> {
+async function storeBootstrapToken(token: string, deviceId: string): Promise<void> {
     try {
         // Try Electron IPC first
         const win = window as any;
         if (win.electron?.store) {
-            await win.electron.store.set('deviceAuthToken', token);
+            await win.electron.store.set('deviceBootstrapToken', token);
             await win.electron.store.set('deviceId', deviceId);
         } else {
-            // Fallback: localStorage (persisted)
-            localStorage.setItem('deviceAuthToken', token);
-            localStorage.setItem('deviceId', deviceId);
-            console.log('✅ Using localStorage for auth token persistence.');
+            // Browser: sessionStorage (cleared on tab close — short-lived)
+            sessionStorage.setItem('deviceBootstrapToken', token);
+            sessionStorage.setItem('deviceId', deviceId);
         }
     } catch (error) {
-        console.error('Failed to store auth token:', error);
-        throw new Error('Failed to store authentication token securely');
+        console.error('Failed to store bootstrap token:', error);
+        throw new Error('Failed to store bootstrap token');
+    }
+}
+
+/**
+ * Exchange bootstrap token for permanent device credential (httpOnly cookie).
+ * Called after the device has been approved by a manager.
+ * The server sets the ff_device cookie — the client never sees the auth token.
+ */
+async function claimDeviceCredential(deviceId: string, bootstrapToken: string): Promise<void> {
+    const res = await fetch('/api/pairing/devices/' + deviceId + '/claim', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ bootstrap_token: bootstrapToken })
+    });
+
+    if (!res.ok) {
+        const data = await res.json();
+        throw new Error(data.error || `HTTP ${res.status}`);
+    }
+
+    // Clear the bootstrap token from storage — it is single-use
+    sessionStorage.removeItem('deviceBootstrapToken');
+    localStorage.removeItem('deviceBootstrapToken');
+    const win = window as any;
+    if (win.electron?.store) {
+        await win.electron?.store?.delete?.('deviceBootstrapToken');
+    }
+}
+
+/**
+ * Check whether a device is pending approval by polling the device endpoint.
+ * Returns true if the device is ACTIVE, false if still PENDING.
+ */
+async function pollDeviceStatus(deviceId: string): Promise<'ACTIVE' | 'PENDING' | 'ERROR'> {
+    try {
+        const res = await fetch('/api/pairing/devices/' + deviceId, {
+            credentials: 'include'
+        });
+        if (!res.ok) return 'ERROR';
+        const data = await res.json();
+        return data.device?.device_status || 'PENDING';
+    } catch {
+        return 'ERROR';
     }
 }
 
@@ -103,7 +146,7 @@ export const DevicePairingVerificationView: React.FC<DevicePairingVerificationVi
     onCancel
 }) => {
     // === STATE ===
-    const [mode, setMode] = useState<'method-select' | 'qr-scan' | 'manual-entry' | 'verifying' | 'success' | 'error'>('method-select');
+    const [mode, setMode] = useState<'method-select' | 'qr-scan' | 'manual-entry' | 'verifying' | 'waiting-approval' | 'claiming' | 'success' | 'error'>('method-select');
     const [manualCode, setManualCode] = useState('');
     const [qrCodeData, setQrCodeData] = useState<QRCodeData | null>(null);
     const [deviceFingerprint, setDeviceFingerprint] = useState<DeviceFingerprint | null>(null);
@@ -112,12 +155,16 @@ export const DevicePairingVerificationView: React.FC<DevicePairingVerificationVi
     const [deviceName, setDeviceName] = useState('');
     const [platform, setPlatform] = useState('');
     const [showDeviceNamePrompt, setShowDeviceNamePrompt] = useState(false);
+    const [pendingDeviceId, setPendingDeviceId] = useState<string | null>(null);
+    const [pendingBootstrapToken, setPendingBootstrapToken] = useState<string | null>(null);
 
     // === REFS ===
-    const videoRef = useRef<HTMLVideoElement>(null);
-    const canvasRef = useRef<HTMLCanvasElement>(null);
+    const videoRef = useRef<HTMLVideoElement | null>(null);
+    const canvasRef = useRef<HTMLCanvasElement | null>(null);
     const streamRef = useRef<MediaStream | null>(null);
     const scanIntervalRef = useRef<NodeJS.Timeout | null>(null);
+    const pollIntervalRef = useRef<NodeJS.Timeout | null>(null);
+    const pollTimeoutRef = useRef<NodeJS.Timeout | null>(null);
 
     // === EFFECTS ===
 
@@ -142,10 +189,18 @@ export const DevicePairingVerificationView: React.FC<DevicePairingVerificationVi
         setDeviceName(devName);
     }, []);
 
-    // Cleanup camera on unmount
+    // Cleanup camera + polling on unmount
     useEffect(() => {
         return () => {
             stopCamera();
+            if (pollIntervalRef.current) {
+                clearInterval(pollIntervalRef.current);
+                pollIntervalRef.current = null;
+            }
+            if (pollTimeoutRef.current) {
+                clearTimeout(pollTimeoutRef.current);
+                pollTimeoutRef.current = null;
+            }
         };
     }, []);
 
@@ -293,10 +348,47 @@ export const DevicePairingVerificationView: React.FC<DevicePairingVerificationVi
 
             const result = await response.json();
 
-            // Store token securely
-            await storeAuthToken(result.auth_token, result.device_id);
+            // Store bootstrap token — NOT the permanent credential.
+            // The permanent credential is only issued via /claim after approval.
+            await storeBootstrapToken(result.bootstrap_token, result.device_id);
+            setPendingDeviceId(result.device_id);
+            setPendingBootstrapToken(result.bootstrap_token);
 
-            // Success state
+            // Switch to waiting-for-approval mode
+            setMode('waiting-approval');
+
+            // Start polling for manager approval
+            pollIntervalRef.current = setInterval(async () => {
+                const status = await pollDeviceStatus(result.device_id);
+                if (status === 'ACTIVE') {
+                    if (pollIntervalRef.current) {
+                        clearInterval(pollIntervalRef.current);
+                        pollIntervalRef.current = null;
+                    }
+                    await claimAndComplete();
+                }
+                // Keep polling while PENDING; show error only after extended timeout
+            }, 3000);
+
+            // Safety timeout: stop polling after 10 minutes
+            pollTimeoutRef.current = setTimeout(() => {
+                if (pollIntervalRef.current) {
+                    clearInterval(pollIntervalRef.current);
+                    pollIntervalRef.current = null;
+                }
+            }, 10 * 60 * 1000);
+        } catch (error: any) {
+            console.error('Pairing verification failed:', error);
+            setError(mapErrorCode(error.message));
+            setMode('error');
+        }
+    };
+
+    // Claim the permanent device credential after manager approval
+    const claimAndComplete = async () => {
+        try {
+            setMode('claiming');
+            await claimDeviceCredential(pendingDeviceId!, pendingBootstrapToken!);
             setMode('success');
 
             // Redirect after 2 seconds
@@ -308,7 +400,7 @@ export const DevicePairingVerificationView: React.FC<DevicePairingVerificationVi
                 }
             }, 2000);
         } catch (error: any) {
-            console.error('Pairing verification failed:', error);
+            console.error('Device claim failed:', error);
             setError(mapErrorCode(error.message));
             setMode('error');
         }
@@ -341,7 +433,12 @@ export const DevicePairingVerificationView: React.FC<DevicePairingVerificationVi
             'CODE_EXPIRED': 'This pairing code has expired. Generate a new one on the manager device.',
             'CODE_ALREADY_USED': 'This code has already been used. Generate a new one.',
             'TOO_MANY_ATTEMPTS': 'Too many failed attempts. Wait a moment before trying again.',
-            'DEVICE_BLOCKED': 'Your device is blocked. Contact your restaurant manager.'
+            'DEVICE_BLOCKED': 'Your device is blocked. Contact your restaurant manager.',
+            'DEVICE_NOT_FOUND': 'Device not found. Please try pairing again.',
+            'DEVICE_NOT_ACTIVE': 'Your device is pending manager approval. Ask your manager to approve it.',
+            'BOOTSTRAP_ALREADY_CLAIMED': 'This pairing has already been claimed. Please try again.',
+            'BOOTSTRAP_EXPIRED': 'The pairing session has expired. Please try pairing again.',
+            'INVALID_BOOTSTRAP_TOKEN': 'Invalid bootstrap token. Please try pairing again.'
         };
 
         return errorMap[code] || code || 'An error occurred during pairing. Please try again.';
@@ -599,6 +696,36 @@ export const DevicePairingVerificationView: React.FC<DevicePairingVerificationVi
                             <Loader className="w-12 h-12 text-cyan-400 animate-spin mb-4" />
                             <h2 className="text-2xl font-bold text-white mb-2">Verifying Pairing Code</h2>
                             <p className="text-slate-400 text-center">Please wait while we verify your device...</p>
+                        </div>
+                    </Card>
+                )}
+
+                {/* === WAITING FOR APPROVAL MODE === */}
+                {mode === 'waiting-approval' && (
+                    <Card className="bg-slate-900 border-slate-700 shadow-2xl">
+                        <div className="p-12 flex flex-col items-center justify-center">
+                            <Loader className="w-12 h-12 text-amber-400 animate-spin mb-4" />
+                            <h2 className="text-2xl font-bold text-white mb-2">Waiting for Manager Approval</h2>
+                            <p className="text-slate-400 text-center mb-4">
+                                Your device has been registered as PENDING.
+                                A manager needs to approve it before it can be activated.
+                            </p>
+                            <p className="text-slate-500 text-sm text-center">
+                                The system is checking for approval every few seconds...
+                            </p>
+                        </div>
+                    </Card>
+                )}
+
+                {/* === CLAIMING CREDENTIAL MODE === */}
+                {mode === 'claiming' && (
+                    <Card className="bg-slate-900 border-slate-700 shadow-2xl">
+                        <div className="p-12 flex flex-col items-center justify-center">
+                            <Loader className="w-12 h-12 text-cyan-400 animate-spin mb-4" />
+                            <h2 className="text-2xl font-bold text-white mb-2">Claiming Device Credential</h2>
+                            <p className="text-slate-400 text-center">
+                                Your device has been approved. Storing your secure device credential...
+                            </p>
                         </div>
                     </Card>
                 )}

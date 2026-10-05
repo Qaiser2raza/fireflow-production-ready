@@ -126,7 +126,7 @@ export async function generatePairingCode(
  * @param deviceName - User-friendly device name
  * @param userAgent - Device's user agent string
  * @param platform - OS platform (ios, android, linux, darwin, win32)
- * @returns session details including JWT
+ * @returns session details including a one-time bootstrap token
  */
 export async function verifyPairingCode(
   restaurantId: string,
@@ -137,7 +137,7 @@ export async function verifyPairingCode(
   userAgent: string,
   platform: string
 ): Promise<{
-    authToken: string;
+    bootstrapToken: string;
     deviceId: string;
     deviceStatus: 'PENDING';
     staffId: string;
@@ -211,16 +211,21 @@ export async function verifyPairingCode(
   if (!targetStaff) throw new Error('STAFF_NOT_FOUND');
 
   // 2. Register/Update device — created as PENDING, requires approval before ACTIVE
-  // The auth_token_hash is a real credential, validated by deviceAuthMiddleware.
-  // It is returned to the caller once; the client stores it in an httpOnly cookie.
-  const authToken = crypto.randomBytes(32).toString('hex');
-  const authTokenHash = await bcrypt.hash(authToken, SALT_ROUNDS);
+  // A one-time bootstrap token is returned to the enrollee. It proves the enrollee
+  // is the browser that submitted the pairing code. The permanent device credential
+  // (auth_token_hash) is generated only at claim time, after manager approval.
+  const bootstrapToken = crypto.randomBytes(32).toString('hex');
+  const bootstrapTokenHash = await bcrypt.hash(bootstrapToken, SALT_ROUNDS);
   const deviceExternalId = crypto.randomUUID();
 
   // Calculate session expiry
   const durationMinutes = pairingCode.device_expiry_duration || (8 * 60); // Default 8h if 0
   const sessionExpiresAt = new Date();
   sessionExpiresAt.setMinutes(sessionExpiresAt.getMinutes() + durationMinutes);
+
+  // Bootstrap token expiry: 15 minutes from now (short window for the enrollee to claim)
+  const bootstrapExpiresAt = new Date();
+  bootstrapExpiresAt.setMinutes(bootstrapExpiresAt.getMinutes() + CODE_EXPIRY_MINUTES);
 
   // Register device in transaction as PENDING (not ACTIVE)
   // Task 07b: A pairing code identifies a pending pairing request. It does not itself
@@ -258,7 +263,9 @@ export async function verifyPairingCode(
       device_fingerprint: deviceFingerprint,
       user_agent: userAgent,
       platform: platform,
-      auth_token_hash: authTokenHash,
+      auth_token_hash: null,  // Set only at claim time after approval
+      bootstrap_token_hash: bootstrapTokenHash,
+      bootstrap_expires_at: bootstrapExpiresAt,
       device_status: 'PENDING',
       is_active: false,
       device_external_id: deviceExternalId,
@@ -298,7 +305,7 @@ export async function verifyPairingCode(
   });
 
   return {
-    authToken,
+    bootstrapToken,
     deviceId: device.id,
     deviceStatus: 'PENDING' as const,
     staffId: targetStaff.id,
@@ -482,6 +489,7 @@ export async function validateDeviceToken(
   });
 
   for (const device of devices) {
+    if (!device.auth_token_hash) continue;
     const valid = await bcrypt.compare(authToken, device.auth_token_hash);
     if (valid) {
       return {
@@ -520,4 +528,118 @@ export async function getPairedDevice(
       staff: { select: { id: true, name: true, email: true } }
     }
   });
+}
+
+/**
+ * Claim a permanent device credential by exchanging a valid bootstrap token.
+ *
+ * Task 07c: The enrollee (who submitted the pairing code) proves identity via the
+ * one-time bootstrap token. The permanent auth_token is generated ONLY here,
+ * after the device has been approved (ACTIVE) by a manager.
+ *
+ * Requirements enforced:
+ * - Device must be ACTIVE (manager-approved)
+ * - Bootstrap token must match the stored bcrypt hash for this device
+ * - Bootstrap token must not be expired
+ * - Bootstrap token must be single-use (hash cleared after claim)
+ *
+ * The auth_token is never returned in the response body. The caller is expected
+ * to set it as an httpOnly cookie via issueDeviceCookie.
+ *
+ * @returns The auth_token (to be set as cookie by the caller), or throws.
+ */
+export async function claimDeviceCredential(
+  deviceId: string,
+  bootstrapToken: string
+): Promise<{ authToken: string; deviceId: string; expiresAt: string }> {
+  if (!bootstrapToken) {
+    throw new Error('BOOTSTRAP_TOKEN_REQUIRED');
+  }
+
+  // Fetch device with bootstrap token hash
+  const device = await prisma.registered_devices.findUnique({
+    where: { id: deviceId },
+    select: {
+      id: true,
+      restaurant_id: true,
+      device_status: true,
+      is_active: true,
+      bootstrap_token_hash: true,
+      bootstrap_expires_at: true,
+      auth_token_hash: true,
+      expires_at: true
+    }
+  });
+
+  if (!device) {
+    throw new Error('DEVICE_NOT_FOUND');
+  }
+
+  // Device must be ACTIVE (approved by manager)
+  if (device.device_status !== 'ACTIVE') {
+    throw new Error('DEVICE_NOT_ACTIVE');
+  }
+
+  // Bootstrap token must be present (not yet claimed)
+  if (!device.bootstrap_token_hash) {
+    throw new Error('BOOTSTRAP_ALREADY_CLAIMED');
+  }
+
+  // Bootstrap token must not be expired
+  if (device.bootstrap_expires_at && new Date() > device.bootstrap_expires_at) {
+    throw new Error('BOOTSTRAP_EXPIRED');
+  }
+
+  // Validate the bootstrap token against the stored hash
+  const bootstrapValid = await bcrypt.compare(bootstrapToken, device.bootstrap_token_hash);
+  if (!bootstrapValid) {
+    throw new Error('INVALID_BOOTSTRAP_TOKEN');
+  }
+
+  // Generate permanent device credential
+  const authToken = crypto.randomBytes(32).toString('hex');
+  const authTokenHash = await bcrypt.hash(authToken, SALT_ROUNDS);
+
+  // Atomically: set auth_token_hash, clear bootstrap token
+  await prisma.$transaction(async (tx) => {
+    // Double-check the device hasn't been claimed in the meantime
+    const current = await (tx.registered_devices as any).findUnique({
+      where: { id: deviceId },
+      select: { bootstrap_token_hash: true }
+    });
+    if (!current?.bootstrap_token_hash) {
+      throw new Error('BOOTSTRAP_ALREADY_CLAIMED');
+    }
+
+    await (tx.registered_devices as any).update({
+      where: { id: deviceId },
+      data: {
+        auth_token_hash: authTokenHash,
+        bootstrap_token_hash: null,
+        bootstrap_expires_at: null,
+        updated_at: new Date()
+      }
+    });
+  });
+
+  // Audit: Log credential issuance (never include the token itself)
+  await prisma.audit_logs.create({
+    data: {
+      restaurant_id: device.restaurant_id,
+      staff_id: null,
+      action_type: 'DEVICE_CREDENTIAL_ISSUED',
+      entity_type: 'REGISTERED_DEVICE',
+      entity_id: deviceId,
+      details: {
+        event: 'device_credential_issued',
+        device_id: deviceId
+      }
+    }
+  });
+
+  return {
+    authToken,
+    deviceId,
+    expiresAt: device.expires_at ? device.expires_at.toISOString() : new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString()
+  };
 }
