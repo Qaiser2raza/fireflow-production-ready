@@ -78,9 +78,11 @@ import {
     generatePairingCode,
     verifyPairingCode,
     cleanupExpiredCodes,
-    listPairedDevices,
-    disableDevice
+    revokeDevice,
+    approveDevice,
+    getPairedDevice
 } from './services/pairing/PairingService';
+import { deviceAuthMiddleware } from './middleware/deviceAuthMiddleware';
 import {
     seatPartyWithCapacityCheck,
     updateGuestCount,
@@ -4797,10 +4799,18 @@ app.post('/api/pairing/generate', authMiddleware, tenantAccessMiddleware, pairin
     // Note: req.staffId and req.restaurantId are populated by authMiddleware
     const staffId = req.staffId;
     const restaurantId = req.restaurantId;
+    const role = req.role;
 
     // Input validation
     if (!restaurantId || !staffId) {
         return res.status(400).json({ error: 'Missing restaurantId or staffId' });
+    }
+
+    // Task 07b: Only manager/admin/owner may generate pairing codes that issue
+    // device credentials. Prevents lower-privileged staff from provisioning
+    // trusted devices.
+    if (!['manager', 'admin', 'super_admin', 'owner'].includes(role || '')) {
+        return res.status(403).json({ error: 'Manager or admin role required to generate pairing codes' });
     }
 
     try {
@@ -4838,32 +4848,38 @@ app.post('/api/pairing/generate', authMiddleware, tenantAccessMiddleware, pairin
 
 /**
  * POST /api/pairing/verify
- * Verify pairing code and register device
- * 
- * Auth: NOT required (device doesn't have token yet)
- * Rate limit: 10/min per IP
- * 
+ * Verify a pairing code and register a device as PENDING.
+ *
+ * Task 07b: This endpoint now requires authentication. A pairing code identifies
+ * a pending request — it does not itself grant tenant access. Cross-tenant
+ * discovery is rejected: restaurantId is derived from the authenticated session.
+ *
+ * Auth: authMiddleware + tenantAccessMiddleware + pairingVerifyLimiter
  * Body:
- * - restaurantId: UUID
- * - codeId: UUID (from generate response)
  * - code: String (6-char code user entered)
- * - deviceFingerprint: String (hash of userAgent + screen + timezone)
+ * - deviceFingerprint: String (SHA-256 of userAgent + screen + timezone)
  * - deviceName: String (user-friendly name)
  * - userAgent: String
  * - platform: String (ios|android|linux|darwin|win32)
  */
-app.post('/api/pairing/verify', pairingVerifyLimiter, async (req, res) => {
-    const {
-        restaurantId,
-        codeId,
-        code,
-        deviceFingerprint,
-        deviceName,
-        userAgent,
-        platform
-    } = req.body;
+app.post('/api/pairing/verify', authMiddleware, tenantAccessMiddleware, pairingVerifyLimiter, async (req, res) => {
+    const { code, deviceFingerprint, deviceName, userAgent, platform } = req.body;
+    const restaurantId = req.restaurantId;
+    const staffId = req.staffId;
+    const role = req.role;
 
-    // Input validation (restaurantId and codeId are optional now since we can look them up via the 6-character code)
+    if (!restaurantId || !staffId) {
+        return res.status(401).json({ error: 'Authentication required' });
+    }
+
+    // Task 07b: Only manager/admin/owner may issue device credentials.
+    // A pairing code is a shared secret — any staff member who knows it can
+    // attempt verification, but only authorized staff should issue credentials
+    // that become trusted device auth tokens.
+    if (!['manager', 'admin', 'super_admin', 'owner'].includes(role || '')) {
+        return res.status(403).json({ error: 'Manager or admin role required to verify pairing codes' });
+    }
+
     if (!code || !deviceFingerprint || !deviceName || !platform) {
         return res.status(400).json({ error: 'Missing required pairing fields' });
     }
@@ -4874,42 +4890,32 @@ app.post('/api/pairing/verify', pairingVerifyLimiter, async (req, res) => {
     }
 
     try {
-        let finalRestaurantId = restaurantId;
-        let finalCodeId = codeId;
-
-        // If client didn't provide restaurantId and codeId (e.g. manual entry or URL scan)
-        if (!finalCodeId || !finalRestaurantId) {
-            const activeCode = await prisma.pairing_codes.findFirst({
-                where: {
-                    pairing_code: code,
-                    is_used: false,
-                    expires_at: { gt: new Date() }
-                }
-            });
-
-            if (!activeCode) {
-                return res.status(404).json({ error: 'Pairing code not found, expired, or already used' });
-            }
-
-            finalCodeId = activeCode.id;
-            finalRestaurantId = activeCode.restaurant_id;
-        }
-
-        // Verify the code we found (or the one passed directly if provided)
-        const pairingCode = await prisma.pairing_codes.findFirst({
+        // Task 07b: No cross-tenant search. The restaurant is derived from the
+        // authenticated session. The plaintext pairing_code column was dropped;
+        // we find the active code by bcrypt comparison against all codes in this restaurant.
+        const candidateCodes = await prisma.pairing_codes.findMany({
             where: {
-                id: finalCodeId,
-                restaurant_id: finalRestaurantId
+                restaurant_id: restaurantId,
+                is_used: false,
+                expires_at: { gt: new Date() }
             }
         });
 
-        if (!pairingCode) {
-            return res.status(404).json({ error: 'Pairing code not found' });
+        let matchedCode = null;
+        for (const candidate of candidateCodes) {
+            if (candidate.hashed_code && await bcrypt.compare(code, candidate.hashed_code)) {
+                matchedCode = candidate;
+                break;
+            }
         }
 
-        const { authToken, deviceId } = await verifyPairingCode(
-            finalRestaurantId,
-            finalCodeId,
+        if (!matchedCode) {
+            return res.status(404).json({ error: 'Pairing code not found, expired, or already used' });
+        }
+
+        const { authToken, deviceId, deviceStatus } = await verifyPairingCode(
+            restaurantId,
+            matchedCode.id,
             code,
             deviceFingerprint,
             deviceName,
@@ -4917,9 +4923,9 @@ app.post('/api/pairing/verify', pairingVerifyLimiter, async (req, res) => {
             platform
         );
 
-        // Notify restaurant via Socket.IO: new device paired
-        io.to(`restaurant:${finalRestaurantId}`).emit('device_change', {
-            type: 'device_registered',
+        // Notify restaurant via Socket.IO: new device pending approval
+        io.to(`restaurant:${restaurantId}`).emit('device_change', {
+            type: 'device_pending',
             device_id: deviceId,
             device_name: deviceName,
             platform: platform
@@ -4928,16 +4934,19 @@ app.post('/api/pairing/verify', pairingVerifyLimiter, async (req, res) => {
         res.json({
             success: true,
             device_id: deviceId,
-            auth_token: authToken, // Send once to client, never store in DB
-            message: 'Device paired successfully',
-            next_steps: 'Save the auth_token securely on your device'
+            device_status: deviceStatus,
+            auth_token: authToken,
+            message: 'Device registered as PENDING. Awaiting manager approval.',
+            next_steps: 'Save the auth_token in an httpOnly cookie. Device requires manager approval before ACTIVE.'
         });
     } catch (error: any) {
         const errorMap: Record<string, number> = {
             'INVALID_CODE': 401,
             'CODE_EXPIRED': 410,
             'CODE_ALREADY_USED': 409,
-            'TOO_MANY_ATTEMPTS': 429
+            'TOO_MANY_ATTEMPTS': 429,
+            'INVALID_DEVICE': 409,
+            'STAFF_NOT_FOUND': 404
         };
 
         const statusCode = errorMap[error.message] || 500;
@@ -4947,22 +4956,81 @@ app.post('/api/pairing/verify', pairingVerifyLimiter, async (req, res) => {
 });
 
 /**
+ * POST /api/pairing/devices/:deviceId/approve
+ * Approve a PENDING device, transitioning it to ACTIVE.
+ *
+ * Auth: authMiddleware + tenantAccessMiddleware + manager/admin/owner role
+ * Task 07b: Separates pairing (PENDING) from trust (ACTIVE).
+ */
+app.post('/api/pairing/devices/:deviceId/approve', authMiddleware, tenantAccessMiddleware, async (req, res) => {
+    const { deviceId } = req.params;
+    const restaurantId = req.restaurantId;
+    const staffId = req.staffId;
+    const role = req.role;
+
+    if (!restaurantId || !staffId) {
+        return res.status(401).json({ error: 'Authentication required' });
+    }
+
+    if (!['manager', 'admin', 'super_admin', 'owner'].includes(role || '')) {
+        return res.status(403).json({ error: 'Manager or admin role required to approve devices' });
+    }
+
+    try {
+        await approveDevice(deviceId, staffId, restaurantId);
+
+        io.to(`restaurant:${restaurantId}`).emit('device_change', {
+            type: 'device_approved',
+            device_id: deviceId
+        });
+
+        res.json({ success: true, message: 'Device approved and is now ACTIVE' });
+    } catch (error: any) {
+        const errorMap: Record<string, number> = {
+            'DEVICE_NOT_FOUND': 404,
+            'DEVICE_NOT_PENDING': 409,
+            'UNAUTHORIZED_APPROVER': 403
+        };
+        const statusCode = errorMap[error.message] || 500;
+        res.status(statusCode).json({ error: error.message || 'Approval failed' });
+    }
+});
+
+/**
  * GET /api/pairing/devices
- * List all paired devices for the current staff member
- * 
- * Auth: Required (via JWT or x-staff-id header)
- * TODO: After JWT implementation, validate token
+ * List all paired devices for the current staff member's restaurant.
+ * Includes device_status (PENDING/ACTIVE/REVOKED).
+ *
+ * Auth: authMiddleware + tenantAccessMiddleware
  */
 app.get('/api/pairing/devices', authMiddleware, tenantAccessMiddleware, async (req, res) => {
     const staffId = req.staffId;
     const restaurantId = req.restaurantId;
 
     if (!staffId || !restaurantId) {
-        return res.status(400).json({ error: 'Missing staffId or restaurantId' });
+        return res.status(401).json({ error: 'Authentication required' });
     }
 
     try {
-        const devices = await listPairedDevices(restaurantId as string, staffId as string);
+        const devices = await prisma.registered_devices.findMany({
+            where: {
+                restaurant_id: restaurantId,
+                staff_id: staffId
+            },
+            select: {
+                id: true,
+                device_name: true,
+                platform: true,
+                device_status: true,
+                is_active: true,
+                created_at: true,
+                updated_at: true,
+                expires_at: true,
+                approved_at: true,
+                revoked_at: true
+            },
+            orderBy: { created_at: 'desc' }
+        });
         res.json({ success: true, devices });
     } catch (error: any) {
         console.error('[ERROR] /api/pairing/devices:', error.message);
@@ -4972,35 +5040,98 @@ app.get('/api/pairing/devices', authMiddleware, tenantAccessMiddleware, async (r
 
 /**
  * DELETE /api/pairing/devices/:deviceId
- * Disable a paired device (revoke without deleting)
- * 
- * Auth: Required
+ * Revoke a paired device (permanent REVOKED status).
+ *
+ * Auth: authMiddleware + tenantAccessMiddleware + manager/admin/owner role
+ * Task 07b: Uses revokeDevice which sets device_status = REVOKED.
  */
 app.delete('/api/pairing/devices/:deviceId', authMiddleware, tenantAccessMiddleware, async (req, res) => {
     const { deviceId } = req.params;
     const staffId = req.staffId;
     const restaurantId = req.restaurantId;
+    const role = req.role;
 
     if (!staffId || !restaurantId) {
-        return res.status(400).json({ error: 'Missing staffId or restaurantId' });
+        return res.status(401).json({ error: 'Authentication required' });
+    }
+
+    if (!['manager', 'admin', 'super_admin', 'owner'].includes(role || '')) {
+        return res.status(403).json({ error: 'Manager or admin role required to revoke devices' });
     }
 
     try {
-        await disableDevice(deviceId, staffId as string, restaurantId as string);
+        await revokeDevice(deviceId, staffId as string, restaurantId as string);
 
-        // Notify restaurant: device disabled
+        // Notify restaurant: device revoked
         io.to(`restaurant:${restaurantId}`).emit('device_change', {
-            type: 'device_disabled',
+            type: 'device_revoked',
             device_id: deviceId
         });
 
-        res.json({ success: true, message: 'Device disabled' });
+        res.json({ success: true, message: 'Device revoked' });
     } catch (error: any) {
+        const errorMap: Record<string, number> = {
+            'DEVICE_NOT_FOUND': 404,
+            'DEVICE_ALREADY_REVOKED': 409
+        };
+        const statusCode = errorMap[error.message] || 500;
         console.error('[ERROR] /api/pairing/devices DELETE:', error.message);
-        res.status(error.message.includes('UNAUTHORIZED') ? 403 : 500).json({
-            error: error.message || 'Failed to disable device'
-        });
+        res.status(statusCode).json({ error: error.message || 'Failed to revoke device' });
     }
+});
+
+/**
+ * GET /api/pairing/devices/:deviceId
+ * Get a specific device by ID for the current staff member's restaurant.
+ *
+ * Auth: authMiddleware + tenantAccessMiddleware
+ */
+app.get('/api/pairing/devices/:deviceId', authMiddleware, tenantAccessMiddleware, async (req, res) => {
+    const { deviceId } = req.params;
+    const restaurantId = req.restaurantId;
+    const role = req.role;
+
+    if (!restaurantId) {
+        return res.status(401).json({ error: 'Authentication required' });
+    }
+
+    try {
+        let device;
+        if (['manager', 'admin', 'super_admin', 'owner'].includes(role || '')) {
+            device = await getPairedDevice(deviceId, restaurantId);
+        } else {
+            device = await getPairedDevice(deviceId, restaurantId);
+        }
+
+        if (!device) {
+            return res.status(404).json({ error: 'Device not found' });
+        }
+
+        res.json({ success: true, device });
+    } catch (error: any) {
+        console.error('[ERROR] /api/pairing/devices GET:', error.message);
+        res.status(500).json({ error: 'Failed to fetch device' });
+    }
+});
+
+/**
+ * GET /api/pairing/devices/:deviceId/token
+ * Validate a device's auth token and return device session info.
+ * Used by device-authenticated clients (e.g., PIN login flow).
+ *
+ * Auth: deviceAuthMiddleware (validates the device token cookie)
+ */
+app.get('/api/pairing/devices/:deviceId/token', deviceAuthMiddleware, async (req, res) => {
+    if (req.deviceId !== req.params.deviceId) {
+        return res.status(403).json({ error: 'Device token does not match requested device' });
+    }
+
+    res.json({
+        success: true,
+        device_id: req.deviceId,
+        restaurant_id: req.deviceRestaurantId,
+        device_status: req.deviceStatus
+    });
 });
 
 // Cleanup job: Delete expired pairing codes every 5 minutes

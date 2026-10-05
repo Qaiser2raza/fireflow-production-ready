@@ -31,23 +31,23 @@ model approval_logs {
 }
 
 model audit_logs {
-  id                String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  restaurant_id     String?      @db.Uuid
-  staff_id          String?      @db.Uuid
-  action_type       String       @db.VarChar(50)
-  entity_type       String       @db.VarChar(50)
-  entity_id         String?      @db.Uuid
-  details           Json?
-  ip_address        String?      @db.Inet
-  created_at        DateTime?    @default(now()) @db.Timestamp(6)
-  from_state        String?
-  performed_by_role String?
-  session_id        String?
-  to_state          String?
-  restaurants       restaurants? @relation(fields: [restaurant_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
-  staff             staff?       @relation(fields: [staff_id], references: [id], onUpdate: NoAction)
-  platform_actor_id String?    @db.Uuid
-  support_session_id String?   @db.Uuid
+  id                 String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  restaurant_id      String?      @db.Uuid
+  staff_id           String?      @db.Uuid
+  action_type        String       @db.VarChar(50)
+  entity_type        String       @db.VarChar(50)
+  entity_id          String?      @db.Uuid
+  details            Json?
+  ip_address         String?      @db.Inet
+  created_at         DateTime?    @default(now()) @db.Timestamp(6)
+  from_state         String?
+  performed_by_role  String?
+  session_id         String?
+  to_state           String?
+  restaurants        restaurants? @relation(fields: [restaurant_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  staff              staff?       @relation(fields: [staff_id], references: [id], onUpdate: NoAction)
+  platform_actor_id  String?      @db.Uuid
+  support_session_id String?      @db.Uuid
 }
 
 model cashier_sessions {
@@ -536,7 +536,7 @@ model orders {
 model pairing_codes {
   id                     String               @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   restaurant_id          String               @db.Uuid
-  pairing_code           String               @db.VarChar(10)
+  pairing_code         String?          @db.VarChar(10)
   created_at             DateTime             @default(now()) @db.Timestamp(6)
   expires_at             DateTime             @default(dbgenerated("(now() + '00:15:00'::interval)")) @db.Timestamp(6)
   hashed_code            String               @db.VarChar(100)
@@ -594,15 +594,15 @@ model printers {
 }
 
 model purchase_order_items {
-  id                String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  purchase_order_id String          @db.Uuid
-  inventory_item_id String          @db.Uuid
-  quantity_ordered  Decimal         @db.Decimal(10, 4)
-  quantity_received Decimal         @default(0) @db.Decimal(10, 4)
-  unit_price        Decimal         @db.Decimal(10, 4)
-  total_price       Decimal         @db.Decimal(10, 2)
-  inventory_items   inventory_items @relation(fields: [inventory_item_id], references: [id])
-  purchase_orders   purchase_orders @relation(fields: [purchase_order_id], references: [id], onDelete: Cascade)
+  id                String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  purchase_order_id String            @db.Uuid
+  inventory_item_id String            @db.Uuid
+  quantity_ordered  Decimal           @db.Decimal(10, 4)
+  quantity_received Decimal           @default(0) @db.Decimal(10, 4)
+  unit_price        Decimal           @db.Decimal(10, 4)
+  total_price       Decimal           @db.Decimal(10, 2)
+  inventory_items   inventory_items   @relation(fields: [inventory_item_id], references: [id])
+  purchase_orders   purchase_orders   @relation(fields: [purchase_order_id], references: [id], onDelete: Cascade)
   stock_movements   stock_movements[]
 }
 
@@ -646,43 +646,52 @@ model registered_devices {
   platform           String?        @db.VarChar(50)
   auth_token_hash    String         @db.VarChar(100)
   is_active          Boolean        @default(true)
+  device_status      DeviceStatus   @default(PENDING)
+  device_external_id String         @unique @db.VarChar(255)
+  approved_by        String?        @db.Uuid
+  approved_at        DateTime?      @db.Timestamp(6)
+  revoked_at         DateTime?      @db.Timestamp(6)
+  revoked_by         String?        @db.Uuid
   last_sync_at       DateTime?
   pairing_code_id    String?        @db.Uuid
   created_at         DateTime       @default(now()) @db.Timestamp(6)
-  updated_at         DateTime       @db.Timestamp(6)
+  updated_at         DateTime       @default(now()) @db.Timestamp(6)
   expires_at         DateTime?
   station_id         String?        @db.Uuid
-  pairing_codes      pairing_codes? @relation(fields: [pairing_code_id], references: [id], onUpdate: NoAction)
+  pairing_codes      pairing_codes? @relation(fields: [pairing_code_id], references: [id])
   restaurants        restaurants    @relation(fields: [restaurant_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
   staff              staff          @relation(fields: [staff_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
-  stations           stations?      @relation(fields: [station_id], references: [id])
+  stations           stations?       @relation(fields: [station_id], references: [id])
+  staff_devices      staff_devices[]
 
   @@unique([restaurant_id, staff_id, device_fingerprint])
+  @@unique([restaurant_id, device_external_id])
   @@index([is_active])
+  @@index([device_status])
   @@index([restaurant_id])
   @@index([staff_id])
 }
 
 model shift_sessions {
-  id              String      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  restaurant_id   String      @db.Uuid
-  business_date   DateTime    @db.Date
-  day_start       DateTime    @db.Timestamp(6)
-  day_end         DateTime?   @db.Timestamp(6)
-  status          ShiftStatus @default(DRAFT)
-  opening_float   Decimal     @default(0) @db.Decimal(10, 2)
-  expected_cash   Decimal     @default(0) @db.Decimal(10, 2)
-  actual_cash     Decimal?    @db.Decimal(10, 2)
-  difference      Decimal?    @db.Decimal(10, 2)
-  terminal_id     String?     @db.VarChar(100)
+  id              String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  restaurant_id   String            @db.Uuid
+  business_date   DateTime          @db.Date
+  day_start       DateTime          @db.Timestamp(6)
+  day_end         DateTime?         @db.Timestamp(6)
+  status          ShiftStatus       @default(DRAFT)
+  opening_float   Decimal           @default(0) @db.Decimal(10, 2)
+  expected_cash   Decimal           @default(0) @db.Decimal(10, 2)
+  actual_cash     Decimal?          @db.Decimal(10, 2)
+  difference      Decimal?          @db.Decimal(10, 2)
+  terminal_id     String?           @db.VarChar(100)
   notes           String?
-  opened_by       String      @db.Uuid
-  closed_by       String?     @db.Uuid
-  created_at      DateTime    @default(now()) @db.Timestamp(6)
-  updated_at      DateTime    @default(now()) @updatedAt @db.Timestamp(6)
-  restaurants     restaurants @relation(fields: [restaurant_id], references: [id], onDelete: Restrict)
-  opened_by_staff staff       @relation("shift_sessions_opened_by", fields: [opened_by], references: [id], onDelete: Restrict)
-  closed_by_staff staff?      @relation("shift_sessions_closed_by", fields: [closed_by], references: [id], onDelete: Restrict)
+  opened_by       String            @db.Uuid
+  closed_by       String?           @db.Uuid
+  created_at      DateTime          @default(now()) @db.Timestamp(6)
+  updated_at      DateTime          @default(now()) @updatedAt @db.Timestamp(6)
+  restaurants     restaurants       @relation(fields: [restaurant_id], references: [id], onDelete: Restrict)
+  opened_by_staff staff             @relation("shift_sessions_opened_by", fields: [opened_by], references: [id], onDelete: Restrict)
+  closed_by_staff staff?            @relation("shift_sessions_closed_by", fields: [closed_by], references: [id], onDelete: Restrict)
   finance_entries finance_entries[]
 
   @@index([restaurant_id, business_date])
@@ -690,21 +699,21 @@ model shift_sessions {
 }
 
 model finance_entries {
-  id                 String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  shift_id           String        @db.Uuid
-  restaurant_id      String        @db.Uuid
-  business_date      DateTime      @db.Date
-  opening_float      Decimal       @db.Decimal(10, 2)
-  expected_cash      Decimal       @db.Decimal(10, 2)
-  actual_cash        Decimal?      @db.Decimal(10, 2)
-  difference         Decimal?      @db.Decimal(10, 2)
-  status             FinanceStatus @default(PENDING_REVIEW)
-  confirmed_by       String?       @db.Uuid
-  confirmed_at       DateTime?     @db.Timestamp(6)
-  rejected_by        String?       @db.Uuid
+  id                 String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  shift_id           String         @db.Uuid
+  restaurant_id      String         @db.Uuid
+  business_date      DateTime       @db.Date
+  opening_float      Decimal        @db.Decimal(10, 2)
+  expected_cash      Decimal        @db.Decimal(10, 2)
+  actual_cash        Decimal?       @db.Decimal(10, 2)
+  difference         Decimal?       @db.Decimal(10, 2)
+  status             FinanceStatus  @default(PENDING_REVIEW)
+  confirmed_by       String?        @db.Uuid
+  confirmed_at       DateTime?      @db.Timestamp(6)
+  rejected_by        String?        @db.Uuid
   rejected_reason    String?
-  created_at         DateTime      @default(now()) @db.Timestamp(6)
-  updated_at         DateTime      @default(now()) @updatedAt @db.Timestamp(6)
+  created_at         DateTime       @default(now()) @db.Timestamp(6)
+  updated_at         DateTime       @default(now()) @updatedAt @db.Timestamp(6)
   shift              shift_sessions @relation(fields: [shift_id], references: [id], onDelete: Restrict)
   restaurants        restaurants    @relation(fields: [restaurant_id], references: [id], onDelete: Restrict)
   confirmed_by_staff staff?         @relation("finance_entries_confirmed_by", fields: [confirmed_by], references: [id], onDelete: Restrict)
@@ -717,20 +726,23 @@ model finance_entries {
 // Tenant-authentication device trust. This is intentionally separate from
 // registered_devices, which represents licensing/device-pairing sessions.
 model staff_devices {
-  id                 String      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  staff_id           String      @db.Uuid
-  restaurant_id      String      @db.Uuid
-  device_fingerprint String      @db.VarChar(255)
-  device_name        String?     @db.VarChar(100)
-  last_used_at       DateTime?   @db.Timestamp(6)
-  created_at         DateTime    @default(now()) @db.Timestamp(6)
-  updated_at         DateTime    @default(now()) @updatedAt @db.Timestamp(6)
-  staff              staff       @relation(fields: [staff_id], references: [id], onDelete: Cascade)
-  restaurants        restaurants @relation(fields: [restaurant_id], references: [id], onDelete: Cascade)
+  id                 String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  staff_id           String            @db.Uuid
+  restaurant_id      String            @db.Uuid
+  device_id          String?           @db.Uuid
+  device_fingerprint String            @db.VarChar(255)
+  device_name        String?           @db.VarChar(100)
+  last_used_at       DateTime?
+  created_at         DateTime          @default(now()) @db.Timestamp(6)
+  updated_at         DateTime          @default(now()) @updatedAt @db.Timestamp(6)
+  registered_devices registered_devices? @relation(fields: [device_id], references: [id], onDelete: SetNull)
+  staff              staff             @relation(fields: [staff_id], references: [id], onDelete: Cascade)
+  restaurants        restaurants       @relation(fields: [restaurant_id], references: [id], onDelete: Cascade)
 
   @@unique([staff_id, device_fingerprint])
   @@index([restaurant_id])
   @@index([staff_id])
+  @@index([device_id])
 }
 
 model reservation_orders {
@@ -763,8 +775,8 @@ model refunds {
   created_at         DateTime  @default(now()) @db.Timestamp(6)
   completed_at       DateTime?
 
-  restaurants        restaurants @relation(fields: [restaurant_id], references: [id], onDelete: Cascade)
-  orders             orders      @relation(fields: [order_id], references: [id], onDelete: Cascade)
+  restaurants restaurants @relation(fields: [restaurant_id], references: [id], onDelete: Cascade)
+  orders      orders      @relation(fields: [order_id], references: [id], onDelete: Cascade)
 
   @@index([restaurant_id])
   @@index([order_id])
@@ -809,41 +821,51 @@ enum SubscriptionActorType {
   OWNER
 }
 
+// Task 07b: Device lifecycle status for registered_devices.
+// PENDING = pairing code verified, awaiting manager approval
+// ACTIVE  = approved, device may authenticate
+// REVOKED = permanently revoked, device auth must fail
+enum DeviceStatus {
+  PENDING
+  ACTIVE
+  REVOKED
+}
+
 model restaurants {
-  id                      String                  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  id                      String                   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   name                    String
-  slug                    String?                 @unique
+  slug                    String?                  @unique
   owner_id                String?
   phone                   String?
   address                 String?
-  currency                String?                 @default("PKR")
-  timezone                String?                 @default("Asia/Karachi")
-  is_active               Boolean                 @default(true)
-  subscription_status     SubscriptionStatus      @default(TRIAL)
-  subscription_plan       String                  @default("BASIC")
-  created_at              DateTime                @default(now())
-  updated_at              DateTime                @default(now())
-  monthly_fee             Decimal?                @db.Decimal(10, 2)
-  tax_enabled             Boolean                 @default(false)
-  tax_rate                Decimal                 @default(0) @db.Decimal(5, 2)
-  service_charge_enabled  Boolean                 @default(false)
-  service_charge_rate     Decimal                 @default(5) @db.Decimal(5, 2)
-  default_guest_count     Int                     @default(2)
-  default_rider_float     Decimal                 @default(5000) @db.Decimal(10, 2)
-  fbr_enabled             Boolean                 @default(false)
+  currency                String?                  @default("PKR")
+  timezone                String?                  @default("Asia/Karachi")
+  is_active               Boolean                  @default(true)
+  subscription_status     SubscriptionStatus       @default(TRIAL)
+  subscription_plan       String                   @default("BASIC")
+  created_at              DateTime                 @default(now())
+  updated_at              DateTime                 @default(now())
+  monthly_fee             Decimal?                 @db.Decimal(10, 2)
+  tax_enabled             Boolean                  @default(false)
+  tax_rate                Decimal                  @default(0) @db.Decimal(5, 2)
+  service_charge_enabled  Boolean                  @default(false)
+  service_charge_rate     Decimal                  @default(5) @db.Decimal(5, 2)
+  default_guest_count     Int                      @default(2)
+  default_rider_float     Decimal                  @default(5000) @db.Decimal(10, 2)
+  fbr_enabled             Boolean                  @default(false)
   fbr_ims_url             String?
   fbr_ntn                 String?
   fbr_pos_id              String?
   logo_url                String?
-  cloud_synced_at         DateTime?               @db.Timestamp(6)
-  onboarding_status       String                  @default("ACTIVE")
-  order_flow_mode         String                  @default("STANDARD") @db.VarChar(20)
-  kitchen_gate_enforced   Boolean                 @default(false)
-  refund_window_days      Int                     @default(7)
-  subscription_expires_at DateTime?               @db.Timestamp(6)
-  trial_ends_at           DateTime?               @db.Timestamp(6)
-  day_start               String                  @default("11:00") @db.VarChar(5)
-  day_end                 String                  @default("01:00") @db.VarChar(5)
+  cloud_synced_at         DateTime?                @db.Timestamp(6)
+  onboarding_status       String                   @default("ACTIVE")
+  order_flow_mode         String                   @default("STANDARD") @db.VarChar(20)
+  kitchen_gate_enforced   Boolean                  @default(false)
+  refund_window_days      Int                      @default(7)
+  subscription_expires_at DateTime?                @db.Timestamp(6)
+  trial_ends_at           DateTime?                @db.Timestamp(6)
+  day_start               String                   @default("11:00") @db.VarChar(5)
+  day_end                 String                   @default("01:00") @db.VarChar(5)
   approval_logs           approval_logs[]
   audit_logs              audit_logs[]
   cashier_sessions        cashier_sessions[]
@@ -907,16 +929,16 @@ model restaurants {
 /// row here; a status change writes the new status and its event in one transaction
 /// (setSubscriptionStatus).
 model subscription_events {
-  id             String                 @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  restaurant_id  String                 @db.Uuid
-  from_status    SubscriptionStatus?
-  to_status      SubscriptionStatus
-  actor_type     SubscriptionActorType
-  actor_id       String?                @db.VarChar(255)
-  reason         String?
-  created_at     DateTime               @default(now()) @db.Timestamp(6)
+  id            String                @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  restaurant_id String                @db.Uuid
+  from_status   SubscriptionStatus?
+  to_status     SubscriptionStatus
+  actor_type    SubscriptionActorType
+  actor_id      String?               @db.VarChar(255)
+  reason        String?
+  created_at    DateTime              @default(now()) @db.Timestamp(6)
 
-  restaurant     restaurants            @relation(fields: [restaurant_id], references: [id], onDelete: Restrict)
+  restaurant restaurants @relation(fields: [restaurant_id], references: [id], onDelete: Restrict)
 
   @@index([restaurant_id, created_at])
 }
@@ -1004,23 +1026,23 @@ model staff {
   current_lng                                             Decimal?             @db.Decimal(11, 8)
   is_available                                            Boolean?             @default(true)
   locked_until                                            DateTime?
-  failed_login_count                                      Int               @default(0)
-  must_change_pin                                         Boolean           @default(false)
+  failed_login_count                                      Int                  @default(0)
+  must_change_pin                                         Boolean              @default(false)
   pin_expires_at                                          DateTime?
   previous_hashed_pin                                     String?
-  is_email_verified                                       Boolean           @default(false)
-  email                                                   String?           @db.VarChar(255)
-  password_hash                                           String?           @db.VarChar(255)
-  must_change_password                                    Boolean           @default(false)
+  is_email_verified                                       Boolean              @default(false)
+  email                                                   String?              @db.VarChar(255)
+  password_hash                                           String?              @db.VarChar(255)
+  must_change_password                                    Boolean              @default(false)
   approval_logs_approval_logs_approved_by_user_idTostaff  approval_logs[]      @relation("approval_logs_approved_by_user_idTostaff")
   approval_logs_approval_logs_requested_by_user_idTostaff approval_logs[]      @relation("approval_logs_requested_by_user_idTostaff")
   audit_logs                                              audit_logs[]
   cashier_sessions_cashier_sessions_closed_byTostaff      cashier_sessions[]   @relation("cashier_sessions_closed_byTostaff")
   cashier_sessions_cashier_sessions_opened_byTostaff      cashier_sessions[]   @relation("cashier_sessions_opened_byTostaff")
-  shift_sessions_opened                                 shift_sessions[]     @relation("shift_sessions_opened_by")
-  shift_sessions_closed                                 shift_sessions[]     @relation("shift_sessions_closed_by")
-  finance_entries_confirmed                             finance_entries[]    @relation("finance_entries_confirmed_by")
-  finance_entries_rejected                              finance_entries[]    @relation("finance_entries_rejected_by")
+  shift_sessions_opened                                   shift_sessions[]     @relation("shift_sessions_opened_by")
+  shift_sessions_closed                                   shift_sessions[]     @relation("shift_sessions_closed_by")
+  finance_entries_confirmed                               finance_entries[]    @relation("finance_entries_confirmed_by")
+  finance_entries_rejected                                finance_entries[]    @relation("finance_entries_rejected_by")
   cashier_shift_logs                                      cashier_shift_logs[]
   delivery_orders                                         delivery_orders[]
   dine_in_orders                                          dine_in_orders[]
@@ -1031,13 +1053,13 @@ model staff {
   orders_orders_assigned_driver_idTostaff                 orders[]             @relation("orders_assigned_driver_idTostaff")
   orders_orders_assigned_waiter_idTostaff                 orders[]             @relation("orders_assigned_waiter_idTostaff")
   registered_devices                                      registered_devices[]
-  staff_devices                                            staff_devices[]
+  staff_devices                                           staff_devices[]
   rider_settlements                                       rider_settlements[]
   rider_shifts                                            rider_shifts[]
   security_events                                         security_events[]
   restaurants                                             restaurants          @relation(fields: [restaurant_id], references: [id], onDelete: Cascade)
   staff_wallet_logs                                       staff_wallet_logs[]
-  refresh_tokens                                         refresh_tokens[]
+  refresh_tokens                                          refresh_tokens[]
   memberships                                             memberships[]
 
   @@unique([restaurant_id, name, role])
@@ -1047,17 +1069,17 @@ model staff {
 }
 
 model refresh_tokens {
-  id                String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  token_family_id    String    @db.VarChar(36)
-  token_hash         String    @db.VarChar(64)
-  staff_id           String    @db.Uuid
-  restaurant_id      String    @db.Uuid
-  expires_at         DateTime  @db.Timestamp(6)
-  revoked_at         DateTime? @db.Timestamp(6)
-  replaced_by_hash   String?   @db.VarChar(64)
-  created_at         DateTime  @default(now()) @db.Timestamp(6)
+  id               String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  token_family_id  String    @db.VarChar(36)
+  token_hash       String    @db.VarChar(64)
+  staff_id         String    @db.Uuid
+  restaurant_id    String    @db.Uuid
+  expires_at       DateTime  @db.Timestamp(6)
+  revoked_at       DateTime? @db.Timestamp(6)
+  replaced_by_hash String?   @db.VarChar(64)
+  created_at       DateTime  @default(now()) @db.Timestamp(6)
 
-  staff              staff     @relation(fields: [staff_id], references: [id], onDelete: Cascade)
+  staff staff @relation(fields: [staff_id], references: [id], onDelete: Cascade)
 
   @@index([token_family_id])
   @@index([staff_id])
@@ -1079,17 +1101,17 @@ model staff_wallet_logs {
 }
 
 model stations {
-  id                 String               @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  restaurant_id      String               @db.Uuid
-  name               String               @db.VarChar(50)
-  is_active          Boolean              @default(true)
-  created_at         DateTime             @default(now())
-  menu_items         menu_items[]
-  order_items        order_items[]
-  printers           printers[]
-  registered_devices registered_devices[]
-  restaurants        restaurants          @relation(fields: [restaurant_id], references: [id], onDelete: Cascade)
-  integrations       integrations[]
+  id                     String                   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  restaurant_id          String                   @db.Uuid
+  name                   String                   @db.VarChar(50)
+  is_active              Boolean                  @default(true)
+  created_at             DateTime                 @default(now())
+  menu_items             menu_items[]
+  order_items            order_items[]
+  printers               printers[]
+  registered_devices     registered_devices[]
+  restaurants            restaurants              @relation(fields: [restaurant_id], references: [id], onDelete: Cascade)
+  integrations           integrations[]
   integration_deliveries integration_deliveries[]
 
   @@unique([restaurant_id, name])
@@ -1271,24 +1293,24 @@ enum StockMovementType {
 }
 
 model stock_movements {
-  id                  String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  restaurant_id       String              @db.Uuid
-  inventory_item_id   String              @db.Uuid
-  movement_type       StockMovementType
-  quantity            Decimal             @db.Decimal(10, 4)
-  unit_cost           Decimal             @default(0) @db.Decimal(15, 4)
-  total_cost          Decimal             @default(0) @db.Decimal(15, 4)
-  reference_type      String              @db.VarChar(50)
-  reference_id        String?             @db.Uuid
-  po_line_id          String?             @db.Uuid
-  stock_count_line_id String?             @db.Uuid
-   operation_key       String              @db.VarChar(120)
-   created_by          String?             @db.VarChar(120)
-   created_at          DateTime            @default(now())
+  id                   String                @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  restaurant_id        String                @db.Uuid
+  inventory_item_id    String                @db.Uuid
+  movement_type        StockMovementType
+  quantity             Decimal               @db.Decimal(10, 4)
+  unit_cost            Decimal               @default(0) @db.Decimal(15, 4)
+  total_cost           Decimal               @default(0) @db.Decimal(15, 4)
+  reference_type       String                @db.VarChar(50)
+  reference_id         String?               @db.Uuid
+  po_line_id           String?               @db.Uuid
+  stock_count_line_id  String?               @db.Uuid
+  operation_key        String                @db.VarChar(120)
+  created_by           String?               @db.VarChar(120)
+  created_at           DateTime              @default(now())
   purchase_order_items purchase_order_items? @relation(fields: [po_line_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
-  stock_count_lines   stock_count_lines?  @relation(fields: [stock_count_line_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
-  restaurants         restaurants         @relation(fields: [restaurant_id], references: [id], onDelete: Cascade)
-  inventory_items     inventory_items     @relation(fields: [inventory_item_id], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  stock_count_lines    stock_count_lines?    @relation(fields: [stock_count_line_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  restaurants          restaurants           @relation(fields: [restaurant_id], references: [id], onDelete: Cascade)
+  inventory_items      inventory_items       @relation(fields: [inventory_item_id], references: [id], onDelete: Restrict, onUpdate: Cascade)
 
   @@unique([restaurant_id, operation_key])
   @@index([restaurant_id, inventory_item_id, created_at])
@@ -1417,6 +1439,7 @@ enum TaxType {
   INCLUSIVE
   EXCLUSIVE
 }
+
 enum SupportSessionStatus {
   ACTIVE
   EXPIRED
@@ -1441,29 +1464,29 @@ model support_sessions {
 }
 
 model outbox {
-  id                String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  restaurant_id     String    @db.Uuid
-  event_type        String    @db.VarChar(50)
-  aggregate_type    String    @db.VarChar(50)
-  aggregate_id      String    @db.Uuid
-  payload           Json
-  status            String    @default("PENDING") @db.VarChar(20)
-  attempt_count     Int       @default(0)
-  available_at      DateTime  @default(now()) @db.Timestamp(6)
-  last_error        String?
-  lock_owner        String?   @db.VarChar(100)
-  lock_expires_at   DateTime? @db.Timestamp(6)
-  occurred_at       DateTime  @default(now()) @db.Timestamp(6)
-  processed_at      DateTime? @db.Timestamp(6)
-  processed_by      String?   @db.VarChar(100)
-  created_at        DateTime  @default(now()) @db.Timestamp(6)
+  id                     String                   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  restaurant_id          String                   @db.Uuid
+  event_type             String                   @db.VarChar(50)
+  aggregate_type         String                   @db.VarChar(50)
+  aggregate_id           String                   @db.Uuid
+  payload                Json
+  status                 String                   @default("PENDING") @db.VarChar(20)
+  attempt_count          Int                      @default(0)
+  available_at           DateTime                 @default(now()) @db.Timestamp(6)
+  last_error             String?
+  lock_owner             String?                  @db.VarChar(100)
+  lock_expires_at        DateTime?                @db.Timestamp(6)
+  occurred_at            DateTime                 @default(now()) @db.Timestamp(6)
+  processed_at           DateTime?                @db.Timestamp(6)
+  processed_by           String?                  @db.VarChar(100)
+  created_at             DateTime                 @default(now()) @db.Timestamp(6)
+  integration_deliveries integration_deliveries[]
+  restaurants            restaurants              @relation(fields: [restaurant_id], references: [id], onDelete: Restrict, onUpdate: Cascade)
 
+  @@unique([aggregate_type, aggregate_id, event_type], name: "outbox_idempotency_key")
   @@index([status, available_at, lock_expires_at])
   @@index([restaurant_id])
   @@index([event_type])
-  @@unique([aggregate_type, aggregate_id, event_type], name: "outbox_idempotency_key")
-  integration_deliveries integration_deliveries[]
-  restaurants            restaurants             @relation(fields: [restaurant_id], references: [id], onDelete: Restrict, onUpdate: Cascade)
 }
 
 enum IntegrationStatus {
@@ -1482,75 +1505,75 @@ enum DeliveryStatus {
 }
 
 model integrations {
-  id                     String             @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  restaurant_id          String             @db.Uuid
-  location_id            String?            @db.Uuid
-  connector_type         String             @db.VarChar(50)
-  connector_version      String?            @db.VarChar(50)
-  status                 IntegrationStatus  @default(ENABLED)
+  id                      String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  restaurant_id           String            @db.Uuid
+  location_id             String?           @db.Uuid
+  connector_type          String            @db.VarChar(50)
+  connector_version       String?           @db.VarChar(50)
+  status                  IntegrationStatus @default(ENABLED)
   configuration_reference String?           @db.VarChar(255)
-  created_at             DateTime           @default(now()) @db.Timestamp(6)
-  updated_at             DateTime           @default(now()) @db.Timestamp(6)
+  created_at              DateTime          @default(now()) @db.Timestamp(6)
+  updated_at              DateTime          @default(now()) @db.Timestamp(6)
 
-  restaurants            restaurants        @relation(fields: [restaurant_id], references: [id], onDelete: Cascade)
-  stations               stations?          @relation(fields: [location_id], references: [id], onDelete: SetNull)
+  restaurants            restaurants              @relation(fields: [restaurant_id], references: [id], onDelete: Cascade)
+  stations               stations?                @relation(fields: [location_id], references: [id], onDelete: SetNull)
   integration_deliveries integration_deliveries[]
 
+  @@unique([restaurant_id, location_id, connector_type])
   @@index([restaurant_id])
   @@index([restaurant_id, status])
-  @@unique([restaurant_id, location_id, connector_type])
 }
 
 model integration_deliveries {
-  id                    String             @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  integration_id        String             @db.Uuid
-  restaurant_id         String             @db.Uuid
-  location_id           String?            @db.Uuid
-  outbox_id             String             @db.Uuid
-  event_type            String             @db.VarChar(50)
-  event_version         Int                @default(1)
-  idempotency_key       String             @db.VarChar(100)
-  correlation_id        String             @db.VarChar(100)
-  status                DeliveryStatus     @default(PENDING)
-  attempt_count         Int                @default(0)
-  available_at          DateTime           @default(now()) @db.Timestamp(6)
-  last_error            String?
-  external_reference    String?            @db.VarChar(255)
-  created_at            DateTime           @default(now()) @db.Timestamp(6)
-  updated_at            DateTime           @default(now()) @db.Timestamp(6)
-  completed_at          DateTime?          @db.Timestamp(6)
-  lock_owner            String?            @db.VarChar(100)
-  lock_expires_at       DateTime?          @db.Timestamp(6)
+  id                 String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  integration_id     String         @db.Uuid
+  restaurant_id      String         @db.Uuid
+  location_id        String?        @db.Uuid
+  outbox_id          String         @db.Uuid
+  event_type         String         @db.VarChar(50)
+  event_version      Int            @default(1)
+  idempotency_key    String         @db.VarChar(100)
+  correlation_id     String         @db.VarChar(100)
+  status             DeliveryStatus @default(PENDING)
+  attempt_count      Int            @default(0)
+  available_at       DateTime       @default(now()) @db.Timestamp(6)
+  last_error         String?
+  external_reference String?        @db.VarChar(255)
+  created_at         DateTime       @default(now()) @db.Timestamp(6)
+  updated_at         DateTime       @default(now()) @db.Timestamp(6)
+  completed_at       DateTime?      @db.Timestamp(6)
+  lock_owner         String?        @db.VarChar(100)
+  lock_expires_at    DateTime?      @db.Timestamp(6)
 
-  integrations          integrations       @relation(fields: [integration_id], references: [id], onDelete: Cascade)
-  outbox                outbox              @relation(fields: [outbox_id], references: [id], onDelete: Cascade)
-  restaurants           restaurants         @relation(fields: [restaurant_id], references: [id], onDelete: Cascade)
-  stations              stations?           @relation(fields: [location_id], references: [id], onDelete: SetNull)
+  integrations integrations @relation(fields: [integration_id], references: [id], onDelete: Cascade)
+  outbox       outbox       @relation(fields: [outbox_id], references: [id], onDelete: Cascade)
+  restaurants  restaurants  @relation(fields: [restaurant_id], references: [id], onDelete: Cascade)
+  stations     stations?    @relation(fields: [location_id], references: [id], onDelete: SetNull)
 
+  @@unique([integration_id, outbox_id])
+  @@unique([integration_id, idempotency_key])
   @@index([integration_id])
   @@index([restaurant_id, status])
   @@index([status, available_at, lock_expires_at])
-  @@unique([integration_id, outbox_id])
-  @@unique([integration_id, idempotency_key])
 }
 
 model payments {
-  id                     String                @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  restaurant_id          String                @db.Uuid
-  order_id               String                @db.Uuid
-  amount                 Decimal               @db.Decimal(10, 2)
-  currency               String                @default("PKR") @db.VarChar(3)
-  status                  PaymentAggregateStatus @default(PENDING)
-  provider               String                @db.VarChar(50)
-  settle_line_key        String?               @unique @db.VarChar(120)
-  provider_reference     String?               @db.VarChar(255)
-  external_reference     String?               @db.VarChar(255)
-  created_at             DateTime              @default(now()) @db.Timestamp(6)
-  updated_at             DateTime              @default(now()) @db.Timestamp(6)
+  id                 String                 @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  restaurant_id      String                 @db.Uuid
+  order_id           String                 @db.Uuid
+  amount             Decimal                @db.Decimal(10, 2)
+  currency           String                 @default("PKR") @db.VarChar(3)
+  status             PaymentAggregateStatus @default(PENDING)
+  provider           String                 @db.VarChar(50)
+  settle_line_key    String?                @unique @db.VarChar(120)
+  provider_reference String?                @db.VarChar(255)
+  external_reference String?                @db.VarChar(255)
+  created_at         DateTime               @default(now()) @db.Timestamp(6)
+  updated_at         DateTime               @default(now()) @db.Timestamp(6)
 
-  restaurants            restaurants           @relation(fields: [restaurant_id], references: [id], onDelete: Restrict)
-  orders                 orders                @relation(fields: [order_id], references: [id], onDelete: Restrict)
-  payment_attempts       payment_attempts[]
+  restaurants      restaurants        @relation(fields: [restaurant_id], references: [id], onDelete: Restrict)
+  orders           orders             @relation(fields: [order_id], references: [id], onDelete: Restrict)
+  payment_attempts payment_attempts[]
 
   @@index([restaurant_id])
   @@index([order_id])
@@ -1558,28 +1581,28 @@ model payments {
 }
 
 model payment_attempts {
-  id                      String                @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  payment_id              String                @db.Uuid
-  restaurant_id           String                @db.Uuid
-  provider                String                @db.VarChar(50)
-  request_idempotency_key String                @db.VarChar(100)
+  id                       String               @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  payment_id               String               @db.Uuid
+  restaurant_id            String               @db.Uuid
+  provider                 String               @db.VarChar(50)
+  request_idempotency_key  String               @db.VarChar(100)
   provider_idempotency_key String               @db.VarChar(100)
-  correlation_id          String                @db.VarChar(100)
-  status                  PaymentAttemptStatus  @default(PENDING)
-  external_reference      String?               @db.VarChar(255)
-  last_error              String?
-  created_at              DateTime              @default(now()) @db.Timestamp(6)
-  updated_at              DateTime              @default(now()) @db.Timestamp(6)
-  completed_at            DateTime?             @db.Timestamp(6)
+  correlation_id           String               @db.VarChar(100)
+  status                   PaymentAttemptStatus @default(PENDING)
+  external_reference       String?              @db.VarChar(255)
+  last_error               String?
+  created_at               DateTime             @default(now()) @db.Timestamp(6)
+  updated_at               DateTime             @default(now()) @db.Timestamp(6)
+  completed_at             DateTime?            @db.Timestamp(6)
 
-  payments                payments              @relation(fields: [payment_id], references: [id], onDelete: Restrict)
-  restaurants             restaurants           @relation(fields: [restaurant_id], references: [id], onDelete: Restrict)
+  payments    payments    @relation(fields: [payment_id], references: [id], onDelete: Restrict)
+  restaurants restaurants @relation(fields: [restaurant_id], references: [id], onDelete: Restrict)
 
+  @@unique([provider, provider_idempotency_key])
+  @@unique([provider, external_reference])
   @@index([payment_id])
   @@index([restaurant_id])
   @@index([status])
-  @@unique([provider, provider_idempotency_key])
-  @@unique([provider, external_reference])
 }
 
 enum FiscalDocumentStatus {
@@ -1600,53 +1623,53 @@ enum FiscalAttemptStatus {
 }
 
 model fiscal_documents {
-  id                String               @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  restaurant_id     String               @db.Uuid
-  order_id          String               @db.Uuid
-  document_type     String               @db.VarChar(50)
-  currency          String               @default("PKR") @db.VarChar(3)
-  subtotal          Decimal               @db.Decimal(10, 2)
-  tax_total         Decimal               @db.Decimal(10, 2)
-  grand_total       Decimal               @db.Decimal(10, 2)
-  status            FiscalDocumentStatus  @default(PENDING)
-  provider_type     String               @db.VarChar(50)
+  id                 String               @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  restaurant_id      String               @db.Uuid
+  order_id           String               @db.Uuid
+  document_type      String               @db.VarChar(50)
+  currency           String               @default("PKR") @db.VarChar(3)
+  subtotal           Decimal              @db.Decimal(10, 2)
+  tax_total          Decimal              @db.Decimal(10, 2)
+  grand_total        Decimal              @db.Decimal(10, 2)
+  status             FiscalDocumentStatus @default(PENDING)
+  provider_type      String               @db.VarChar(50)
   provider_reference String?              @db.VarChar(255)
-  issued_at         DateTime?             @db.Timestamp(6)
-  correlation_id    String               @db.VarChar(100)
-  created_at        DateTime             @default(now()) @db.Timestamp(6)
-  updated_at        DateTime             @default(now()) @db.Timestamp(6)
+  issued_at          DateTime?            @db.Timestamp(6)
+  correlation_id     String               @db.VarChar(100)
+  created_at         DateTime             @default(now()) @db.Timestamp(6)
+  updated_at         DateTime             @default(now()) @db.Timestamp(6)
 
-  restaurants       restaurants           @relation(fields: [restaurant_id], references: [id], onDelete: Restrict)
-  orders            orders                @relation(fields: [order_id], references: [id], onDelete: Restrict)
-  fiscal_attempts   fiscal_attempts[]
+  restaurants     restaurants       @relation(fields: [restaurant_id], references: [id], onDelete: Restrict)
+  orders          orders            @relation(fields: [order_id], references: [id], onDelete: Restrict)
+  fiscal_attempts fiscal_attempts[]
 
+  @@unique([restaurant_id, order_id, document_type])
   @@index([restaurant_id])
   @@index([order_id])
   @@index([restaurant_id, order_id])
-  @@unique([restaurant_id, order_id, document_type])
 }
 
 model fiscal_attempts {
-  id                  String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  fiscal_document_id  String              @db.Uuid
-  restaurant_id       String              @db.Uuid
-  provider_type       String              @db.VarChar(50)
-  status              FiscalAttemptStatus  @default(PENDING)
-  idempotency_key     String              @db.VarChar(100)
-  external_reference  String?             @db.VarChar(255)
-  last_error          String?
-  correlation_id      String              @db.VarChar(100)
-  created_at          DateTime            @default(now()) @db.Timestamp(6)
-  updated_at          DateTime            @default(now()) @db.Timestamp(6)
-  completed_at        DateTime?           @db.Timestamp(6)
+  id                 String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  fiscal_document_id String              @db.Uuid
+  restaurant_id      String              @db.Uuid
+  provider_type      String              @db.VarChar(50)
+  status             FiscalAttemptStatus @default(PENDING)
+  idempotency_key    String              @db.VarChar(100)
+  external_reference String?             @db.VarChar(255)
+  last_error         String?
+  correlation_id     String              @db.VarChar(100)
+  created_at         DateTime            @default(now()) @db.Timestamp(6)
+  updated_at         DateTime            @default(now()) @db.Timestamp(6)
+  completed_at       DateTime?           @db.Timestamp(6)
 
-  fiscal_documents    fiscal_documents    @relation(fields: [fiscal_document_id], references: [id], onDelete: Restrict)
-  restaurants         restaurants         @relation(fields: [restaurant_id], references: [id], onDelete: Restrict)
+  fiscal_documents fiscal_documents @relation(fields: [fiscal_document_id], references: [id], onDelete: Restrict)
+  restaurants      restaurants      @relation(fields: [restaurant_id], references: [id], onDelete: Restrict)
 
+  @@unique([provider_type, idempotency_key])
   @@index([fiscal_document_id])
   @@index([restaurant_id])
   @@index([status])
-  @@unique([provider_type, idempotency_key])
 }
 
 enum PlatformRole {
@@ -1662,18 +1685,18 @@ enum AccountStatus {
 }
 
 model owner_invites {
-  id              String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  restaurant_id   String    @db.Uuid
-  email           String    @db.VarChar(255)
-  supabase_user_id String?  @db.VarChar(255)
-  state           String    @default("INVITE_PENDING") @db.VarChar(30)
-  attempt_count   Int       @default(0)
-  last_error      String?   @db.VarChar(255)
-  invited_at      DateTime? @db.Timestamp(6)
-  created_at      DateTime  @default(now()) @db.Timestamp(6)
-  updated_at      DateTime  @default(now()) @db.Timestamp(6)
+  id               String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  restaurant_id    String    @db.Uuid
+  email            String    @db.VarChar(255)
+  supabase_user_id String?   @db.VarChar(255)
+  state            String    @default("INVITE_PENDING") @db.VarChar(30)
+  attempt_count    Int       @default(0)
+  last_error       String?   @db.VarChar(255)
+  invited_at       DateTime? @db.Timestamp(6)
+  created_at       DateTime  @default(now()) @db.Timestamp(6)
+  updated_at       DateTime  @default(now()) @db.Timestamp(6)
 
-  restaurants     restaurants @relation(fields: [restaurant_id], references: [id], onDelete: Cascade)
+  restaurants restaurants @relation(fields: [restaurant_id], references: [id], onDelete: Cascade)
 
   @@unique([restaurant_id, email])
   @@index([state])
@@ -1681,23 +1704,22 @@ model owner_invites {
 }
 
 model platform_users {
-
-  id                      String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  email                   String           @db.VarChar(255)
-  supabase_id             String?          @unique @db.VarChar(255)
-  email_verified          Boolean          @default(false)
-  password_hash           String           @db.VarChar(255)
-  name                    String           @db.VarChar(255)
-  role                    PlatformRole
-  status                  AccountStatus    @default(ACTIVE)
-  locked_until            DateTime?
-  failed_login_count      Int              @default(0)
-  must_change_password    Boolean          @default(false)
-  last_login              DateTime?
-  created_at              DateTime         @default(now()) @db.Timestamp(6)
-  updated_at              DateTime         @default(now()) @db.Timestamp(6)
-  password_reset_tokens   password_reset_tokens[]
-  platform_sessions       platform_sessions[]
+  id                        String                      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  email                     String                      @db.VarChar(255)
+  supabase_id               String?                     @unique @db.VarChar(255)
+  email_verified            Boolean                     @default(false)
+  password_hash             String                      @db.VarChar(255)
+  name                      String                      @db.VarChar(255)
+  role                      PlatformRole
+  status                    AccountStatus               @default(ACTIVE)
+  locked_until              DateTime?
+  failed_login_count        Int                         @default(0)
+  must_change_password      Boolean                     @default(false)
+  last_login                DateTime?
+  created_at                DateTime                    @default(now()) @db.Timestamp(6)
+  updated_at                DateTime                    @default(now()) @db.Timestamp(6)
+  password_reset_tokens     password_reset_tokens[]
+  platform_sessions         platform_sessions[]
   platform_password_history platform_password_history[]
 
   @@index([email])
@@ -1706,13 +1728,13 @@ model platform_users {
 }
 
 model password_reset_tokens {
-  id               String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  platform_user_id String           @db.Uuid
-  token_hash       String           @db.VarChar(64)
-  expires_at       DateTime         @db.Timestamp(6)
-  used_at          DateTime?        @db.Timestamp(6)
-  created_at       DateTime         @default(now()) @db.Timestamp(6)
-  platform_user    platform_users   @relation(fields: [platform_user_id], references: [id], onDelete: Cascade)
+  id               String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  platform_user_id String         @db.Uuid
+  token_hash       String         @db.VarChar(64)
+  expires_at       DateTime       @db.Timestamp(6)
+  used_at          DateTime?      @db.Timestamp(6)
+  created_at       DateTime       @default(now()) @db.Timestamp(6)
+  platform_user    platform_users @relation(fields: [platform_user_id], references: [id], onDelete: Cascade)
 
   @@index([platform_user_id])
   @@index([token_hash])
@@ -1720,17 +1742,17 @@ model password_reset_tokens {
 }
 
 model platform_sessions {
-  id               String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  platform_user_id String           @db.Uuid
-  jti              String           @unique @db.VarChar(36)
+  id                 String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  platform_user_id   String         @db.Uuid
+  jti                String         @unique @db.VarChar(36)
   refresh_token_hash String?        @db.VarChar(64)
-  token_family_id  String?          @db.VarChar(36)
-  replaced_by_jti  String?          @db.VarChar(36)
-  expires_at       DateTime         @db.Timestamp(6)
-  revoked_at       DateTime?        @db.Timestamp(6)
-  created_at       DateTime         @default(now()) @db.Timestamp(6)
-  user_agent       String?          @db.VarChar(255)
-  platform_user    platform_users   @relation(fields: [platform_user_id], references: [id], onDelete: Cascade)
+  token_family_id    String?        @db.VarChar(36)
+  replaced_by_jti    String?        @db.VarChar(36)
+  expires_at         DateTime       @db.Timestamp(6)
+  revoked_at         DateTime?      @db.Timestamp(6)
+  created_at         DateTime       @default(now()) @db.Timestamp(6)
+  user_agent         String?        @db.VarChar(255)
+  platform_user      platform_users @relation(fields: [platform_user_id], references: [id], onDelete: Cascade)
 
   @@index([platform_user_id])
   @@index([jti])
@@ -1739,25 +1761,25 @@ model platform_sessions {
 }
 
 model platform_password_history {
-  id               String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  platform_user_id String           @db.Uuid
-  password_hash    String           @db.VarChar(255)
-  created_at       DateTime         @default(now()) @db.Timestamp(6)
-  platform_user    platform_users   @relation(fields: [platform_user_id], references: [id], onDelete: Cascade)
+  id               String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  platform_user_id String         @db.Uuid
+  password_hash    String         @db.VarChar(255)
+  created_at       DateTime       @default(now()) @db.Timestamp(6)
+  platform_user    platform_users @relation(fields: [platform_user_id], references: [id], onDelete: Cascade)
 
   @@index([platform_user_id])
 }
 
 model email_verification_tokens {
-  id            String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  email         String    @db.VarChar(255)
-  staff_id      String?   @db.Uuid
-  restaurant_id String?   @db.Uuid
-  token         String    @unique @db.VarChar(255)
-  expires_at    DateTime  @db.Timestamp(6)
-  used          Boolean   @default(false)
-  created_at    DateTime  @default(now()) @db.Timestamp(6)
-  updated_at    DateTime  @default(now()) @updatedAt @db.Timestamp(6)
+  id            String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  email         String   @db.VarChar(255)
+  staff_id      String?  @db.Uuid
+  restaurant_id String?  @db.Uuid
+  token         String   @unique @db.VarChar(255)
+  expires_at    DateTime @db.Timestamp(6)
+  used          Boolean  @default(false)
+  created_at    DateTime @default(now()) @db.Timestamp(6)
+  updated_at    DateTime @default(now()) @updatedAt @db.Timestamp(6)
 
   email_deliveries email_deliveries[]
 
@@ -1769,14 +1791,14 @@ model email_verification_tokens {
 }
 
 model staff_password_reset_tokens {
-  id         String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  staff_id   String    @db.Uuid
-  email      String    @db.VarChar(255)
-  token      String    @unique @db.VarChar(255)
-  expires_at DateTime  @db.Timestamp(6)
-  used       Boolean   @default(false)
-  created_at DateTime  @default(now()) @db.Timestamp(6)
-  updated_at DateTime  @default(now()) @updatedAt @db.Timestamp(6)
+  id         String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  staff_id   String   @db.Uuid
+  email      String   @db.VarChar(255)
+  token      String   @unique @db.VarChar(255)
+  expires_at DateTime @db.Timestamp(6)
+  used       Boolean  @default(false)
+  created_at DateTime @default(now()) @db.Timestamp(6)
+  updated_at DateTime @default(now()) @updatedAt @db.Timestamp(6)
 
   @@index([staff_id])
   @@index([email])
@@ -1796,35 +1818,35 @@ enum MembershipRole {
 }
 
 model users {
-  id                    String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  email                 String              @unique @db.VarChar(255)
-  password_hash         String              @db.VarChar(255)
-  name                  String              @db.VarChar(255)
-  phone                 String?             @db.VarChar(50)
-  email_verified_at     DateTime?           @db.Timestamp(6)
-  is_active             Boolean             @default(true)
-  failed_login_count    Int                 @default(0)
-  locked_until          DateTime?           @db.Timestamp(6)
-  last_login_at         DateTime?           @db.Timestamp(6)
-  created_at            DateTime            @default(now()) @db.Timestamp(6)
-  updated_at            DateTime            @default(now()) @updatedAt @db.Timestamp(6)
+  id                 String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  email              String    @unique @db.VarChar(255)
+  password_hash      String    @db.VarChar(255)
+  name               String    @db.VarChar(255)
+  phone              String?   @db.VarChar(50)
+  email_verified_at  DateTime? @db.Timestamp(6)
+  is_active          Boolean   @default(true)
+  failed_login_count Int       @default(0)
+  locked_until       DateTime? @db.Timestamp(6)
+  last_login_at      DateTime? @db.Timestamp(6)
+  created_at         DateTime  @default(now()) @db.Timestamp(6)
+  updated_at         DateTime  @default(now()) @updatedAt @db.Timestamp(6)
 
-  memberships           memberships[]
-  user_sessions         user_sessions[]
+  memberships   memberships[]
+  user_sessions user_sessions[]
 }
 
 model memberships {
-  id                    String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  user_id               String              @db.Uuid
-  restaurant_id         String              @db.Uuid
-  role                  MembershipRole      @default(VIEWER)
-  staff_id              String?             @db.Uuid
-  created_at            DateTime            @default(now()) @db.Timestamp(6)
-  updated_at            DateTime            @default(now()) @updatedAt @db.Timestamp(6)
+  id            String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  user_id       String         @db.Uuid
+  restaurant_id String         @db.Uuid
+  role          MembershipRole @default(VIEWER)
+  staff_id      String?        @db.Uuid
+  created_at    DateTime       @default(now()) @db.Timestamp(6)
+  updated_at    DateTime       @default(now()) @updatedAt @db.Timestamp(6)
 
-  user                  users               @relation(fields: [user_id], references: [id], onDelete: Cascade)
-  restaurant            restaurants         @relation(fields: [restaurant_id], references: [id], onDelete: Cascade)
-  staff                 staff?              @relation(fields: [staff_id], references: [id], onDelete: SetNull)
+  user       users       @relation(fields: [user_id], references: [id], onDelete: Cascade)
+  restaurant restaurants @relation(fields: [restaurant_id], references: [id], onDelete: Cascade)
+  staff      staff?      @relation(fields: [staff_id], references: [id], onDelete: SetNull)
 
   @@unique([user_id, restaurant_id])
   @@index([user_id])
@@ -1833,23 +1855,23 @@ model memberships {
 }
 
 model user_sessions {
-  id                    String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  user_id               String              @db.Uuid
-  jti                   String              @unique @db.VarChar(36)
-  refresh_token_hash    String              @db.VarChar(64)
-  token_family_id       String              @db.VarChar(36)
-  expires_at            DateTime            @db.Timestamp(6)
-  revoked_at            DateTime?           @db.Timestamp(6)
-  created_at            DateTime            @default(now()) @db.Timestamp(6)
-  user_agent            String?             @db.VarChar(255)
-  ip_address            String?             @db.VarChar(45)
+  id                 String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  user_id            String    @db.Uuid
+  jti                String    @unique @db.VarChar(36)
+  refresh_token_hash String    @db.VarChar(64)
+  token_family_id    String    @db.VarChar(36)
+  expires_at         DateTime  @db.Timestamp(6)
+  revoked_at         DateTime? @db.Timestamp(6)
+  created_at         DateTime  @default(now()) @db.Timestamp(6)
+  user_agent         String?   @db.VarChar(255)
+  ip_address         String?   @db.VarChar(45)
   // Task 03b: the session is bound to exactly one restaurant. Nullable only so
   // pre-03b rows can exist during rollout; a NULL row is treated as invalid and
   // forces re-login (never resolved from memberships).
-  restaurant_id         String?             @db.Uuid
+  restaurant_id      String?   @db.Uuid
 
-  user                  users               @relation(fields: [user_id], references: [id], onDelete: Cascade)
-  restaurant            restaurants?        @relation(fields: [restaurant_id], references: [id], onDelete: Cascade)
+  user       users        @relation(fields: [user_id], references: [id], onDelete: Cascade)
+  restaurant restaurants? @relation(fields: [restaurant_id], references: [id], onDelete: Cascade)
 
   @@index([user_id])
   @@index([token_family_id])
@@ -1870,20 +1892,20 @@ enum EmailDeliveryStatus {
 }
 
 model email_deliveries {
-  id                       String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  restaurant_id            String?             @db.Uuid
-  email_verification_token_id String?          @db.Uuid
-  template                 String              @db.VarChar(100)
-  status                   EmailDeliveryStatus @default(PENDING)
-  attempt_count            Int                 @default(0)
-  available_at             DateTime            @default(now()) @db.Timestamp(6)
-  provider_message_id      String?             @db.VarChar(255)
-  last_error               String?             @db.Text
-  lock_owner               String?             @db.VarChar(255)
-  lock_expires_at           DateTime?           @db.Timestamp(6)
-  processed_at             DateTime?           @db.Timestamp(6)
-  created_at               DateTime            @default(now()) @db.Timestamp(6)
-  updated_at               DateTime            @default(now()) @updatedAt @db.Timestamp(6)
+  id                          String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  restaurant_id               String?             @db.Uuid
+  email_verification_token_id String?             @db.Uuid
+  template                    String              @db.VarChar(100)
+  status                      EmailDeliveryStatus @default(PENDING)
+  attempt_count               Int                 @default(0)
+  available_at                DateTime            @default(now()) @db.Timestamp(6)
+  provider_message_id         String?             @db.VarChar(255)
+  last_error                  String?             @db.Text
+  lock_owner                  String?             @db.VarChar(255)
+  lock_expires_at             DateTime?           @db.Timestamp(6)
+  processed_at                DateTime?           @db.Timestamp(6)
+  created_at                  DateTime            @default(now()) @db.Timestamp(6)
+  updated_at                  DateTime            @default(now()) @updatedAt @db.Timestamp(6)
 
   email_verification_tokens email_verification_tokens? @relation(fields: [email_verification_token_id], references: [id], onDelete: SetNull)
 
@@ -1891,4 +1913,3 @@ model email_deliveries {
   @@index([restaurant_id])
   @@index([email_verification_token_id])
 }
-

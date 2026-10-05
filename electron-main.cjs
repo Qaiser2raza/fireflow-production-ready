@@ -8,7 +8,45 @@ let store;
     try {
         console.log('[MAIN] Initializing Secure Store...');
         const { default: Store } = await import('electron-store');
-        store = new Store({ encryptionKey: 'fireflow-secret-key-2026' });
+        const crypto = require('crypto');
+
+        const isProd = process.env.NODE_ENV === 'production';
+
+        // Resolve encryption key with fallback chain:
+        // 1. Explicit env var (FIREFLOW_ELECTRON_ENCRYPTION_KEY) — for containerized or CI deployments
+        // 2. Per-installation key persisted in userData directory — for packaged desktop installs
+        // 3. Random dev key — for local development only (data does not persist across restarts)
+        let encryptionKey = process.env.FIREFLOW_ELECTRON_ENCRYPTION_KEY;
+
+        if (!encryptionKey && isProd) {
+            // Packaged desktop: generate once per installation and persist in userData.
+            // This avoids crashes when the env var is absent and provides per-installation
+            // key isolation without requiring keytar or an installer script.
+            const userDataPath = app.getPath('userData');
+            const keyFile = path.join(userDataPath, 'secret.key');
+            try {
+                if (fs.existsSync(keyFile)) {
+                    encryptionKey = fs.readFileSync(keyFile, 'utf8').trim();
+                    console.log('[MAIN] Loaded per-installation encryption key from userData.');
+                } else {
+                    encryptionKey = crypto.randomBytes(32).toString('hex');
+                    fs.writeFileSync(keyFile, encryptionKey, { mode: 0o600 });
+                    console.log('[MAIN] Generated and persisted new per-installation encryption key.');
+                }
+            } catch (e) {
+                console.error('[MAIN] FATAL: Cannot read/write per-installation encryption key in production.');
+                throw new Error('FIREFLOW_ELECTRON_ENCRYPTION_KEY or per-installation key required in production');
+            }
+        }
+
+        if (!encryptionKey && !isProd) {
+            // Dev/test: generate a random key per process so data is still
+            // encrypted but does not persist across restarts (acceptable for dev).
+            encryptionKey = crypto.randomBytes(32).toString('hex');
+            console.warn('[MAIN] No FIREFLOW_ELECTRON_ENCRYPTION_KEY set; using random dev key (data will not persist across restarts).');
+        }
+
+        store = new Store({ encryptionKey });
         console.log('[MAIN] Secure Store Ready.');
     } catch (e) {
         console.error('[MAIN] Failed to initialize electron-store:', e);
