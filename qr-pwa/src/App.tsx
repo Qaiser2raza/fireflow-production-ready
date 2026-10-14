@@ -8,6 +8,8 @@ import { getCart, addToCart, updateQuantity, clearCart } from './lib/db';
 export default function App() {
   const [tableId, setTableId] = useState<string | null>(null);
   const [slug, setSlug] = useState<string | null>(null);
+  const [sig, setSig] = useState<string | null>(null);
+  const [ts, setTs] = useState<string | null>(null);
   const [orderId, setOrderId] = useState<string | null>(localStorage.getItem('currentOrderId'));
   const [cartItems, setCartItems] = useState<any[]>([]);
   const [isCartOpen, setIsCartOpen] = useState(false);
@@ -15,13 +17,17 @@ export default function App() {
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const table = params.get('table');
-    const slugParam = params.get('slug'); // For dev/fallback
+    const slugParam = params.get('slug');
+    const sigParam = params.get('sig');
+    const tsParam = params.get('ts');
     const pathParts = window.location.pathname.split('/');
     // e.g. /menu/pizza-palace/order => pathParts = ['', 'menu', 'pizza-palace', 'order']
     // e.g. /pwa/pizza-palace/order => pathParts = ['', 'pwa', 'pizza-palace', 'order']
     const extractedSlug = slugParam || (pathParts.length >= 3 ? pathParts[pathParts.length - 2] : null);
 
     if (extractedSlug) setSlug(extractedSlug);
+    if (sigParam) setSig(sigParam);
+    if (tsParam) setTs(tsParam);
     if (table) {
       setTableId(table);
       getCart(table).then(setCartItems);
@@ -70,7 +76,7 @@ export default function App() {
   }
 
   if (orderId) {
-    return <OrderTracking orderId={orderId} onNewOrder={handleNewOrder} />;
+    return <OrderTracking orderId={orderId} slug={slug} sig={sig} ts={ts} onNewOrder={handleNewOrder} />;
   }
 
   const cartTotal = cartItems.reduce((acc, item) => acc + item.price * item.quantity, 0);
@@ -84,7 +90,7 @@ export default function App() {
       </header>
 
       <main className="max-w-3xl mx-auto">
-        <MenuDisplay slug={slug} onAddToCart={handleAddToCart} />
+        <MenuDisplay slug={slug} table={tableId} sig={sig} ts={ts} onAddToCart={handleAddToCart} />
       </main>
 
       {cartCount > 0 && (
@@ -120,6 +126,8 @@ export default function App() {
         items={cartItems}
         tableId={tableId}
         slug={slug}
+        sig={sig}
+        ts={ts}
         onUpdateQuantity={handleUpdateQuantity}
         onOrderPlaced={handleOrderPlaced}
         total={cartTotal}

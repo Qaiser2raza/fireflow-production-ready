@@ -4032,15 +4032,15 @@ app.delete('/api/menu_items', authMiddleware, tenantAccessMiddleware, async (req
 
 // Categories
 app.get('/api/menu_categories', qrMenuLimiter, async (req, res) => {
-    // Task 06: tenant is resolved from the QR credential (slug + sig + ts),
+    // Task 06: tenant is resolved from the QR credential (slug + table + sig + ts),
     // replacing the old RESTAURANT_ID env var. The signature verifies
     // that the request is tied to a legitimate printed QR code.
-    const { slug, sig, ts } = req.query;
+    const { slug, table, sig, ts } = req.query;
     const { format } = req.query;
 
     const verified = await verifyQRRequest(
         slug as string | undefined,
-        undefined, // no table needed for menu read
+        table as string | number | undefined,
         sig as string | undefined,
         ts as string | undefined
     );
@@ -4110,6 +4110,64 @@ app.delete('/api/menu_categories', authMiddleware, async (req, res) => {
         io.to(`restaurant:${req.restaurantId}`).emit('db_change', { table: 'menu_categories', eventType: 'DELETE', id });
         res.json({ success: true });
     } catch (e: any) {
+        res.status(500).json({ error: e.message });
+    }
+});
+
+// Public menu items endpoint for QR customer ordering
+// Task 06: tenant resolved from QR credential (slug + table + sig + ts), like categories.
+// Server-side price/availability validation ensures consistency with order submission.
+app.get('/api/menu_items_public', qrMenuLimiter, async (req, res) => {
+    const { slug, table, sig, ts } = req.query;
+
+    const verified = await verifyQRRequest(
+        slug as string | undefined,
+        table as string | number | undefined,
+        sig as string | undefined,
+        ts as string | undefined
+    );
+
+    if (!verified.valid) {
+        return res.status(404).json({ error: 'Restaurant not found' });
+    }
+
+    const restaurantId = verified.restaurantId;
+
+    try {
+        const items = await prisma.menu_items.findMany({
+            where: {
+                restaurant_id: restaurantId,
+                is_available: true
+            },
+            include: {
+                menu_categories: { select: { id: true, name: true } },
+                menu_item_variants: { select: { id: true, name: true, name_urdu: true, price: true } }
+            },
+            orderBy: { name: 'asc' }
+        });
+
+        // Return only public fields needed for customer ordering
+        const publicItems = items.map((item: any) => ({
+            id: item.id,
+            name: item.name,
+            name_urdu: item.name_urdu ?? null,
+            description: item.description ?? null,
+            price: Number(item.price), // base price
+            available: item.is_available,
+            category_id: item.category_id ?? null,
+            menu_categories: item.menu_categories ? { id: item.menu_categories.id, name: item.menu_categories.name } : null,
+            variants: item.menu_item_variants
+                .map((v: any) => ({
+                    id: v.id,
+                    name: v.name,
+                    name_urdu: v.name_urdu ?? null,
+                    price: Number(v.price),
+                })),
+        }));
+
+        res.json(publicItems);
+    } catch (e: any) {
+        console.error('GET /api/menu_items_public ERROR:', e);
         res.status(500).json({ error: e.message });
     }
 });

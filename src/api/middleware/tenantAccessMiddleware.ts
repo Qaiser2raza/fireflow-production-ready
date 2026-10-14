@@ -82,6 +82,7 @@ export const EXEMPT_ROUTES: RouteClassification[] = [
    { pattern: '/api/orders/qr', class: 'PUBLIC_QR', reason: 'unauthenticated public QR order submission; tenant resolved from signed slug credential (Task 06), hardened with qrOrderLimiter' },
    { pattern: '/api/orders/qr-status', class: 'PUBLIC_QR', reason: 'unauthenticated public QR status polling; tenant scoped via signed slug credential (Task 06), UUID guard + qrStatusLimiter' },
    { pattern: '/api/menu_categories', class: 'PUBLIC_QR', reason: 'public QR menu read; tenant resolved from signed slug credential (Task 06) replacing RESTAURANT_ID env, rate-limited' },
+   { pattern: '/api/menu_items_public', class: 'PUBLIC_QR', reason: 'public QR menu items read; tenant resolved from signed slug credential (Task 06), server-side price/availability validation' },
    { pattern: '/api/pairing/verify', class: 'AUTH', reason: 'Task 07c: verify is unauthenticated — the pairing code is the shared secret; restaurant is derived from the code, not the session' },
    { pattern: '/api/pairing/devices/:deviceId/claim', class: 'AUTH', reason: 'Task 07c: claim is unauthenticated — the bootstrap token is the sole credential; the enrollee browser exchanges it for the device cookie' },
    { pattern: '/api/pairing/devices/:deviceId/token', class: 'AUTH', reason: 'Task 07b: device token validation route (deviceAuthMiddleware); must remain reachable so a blocked tenant can re-authenticate via paired device' },

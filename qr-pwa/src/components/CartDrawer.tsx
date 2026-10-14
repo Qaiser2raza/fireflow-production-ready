@@ -10,10 +10,12 @@ interface CartDrawerProps {
   onUpdateQuantity: (id: string, qty: number) => void;
   onOrderPlaced: (orderId: string) => void;
   slug: string;
+  sig: string;
+  ts: string;
   total: number;
 }
 
-export function CartDrawer({ isOpen, onClose, items, tableId, slug, onUpdateQuantity, onOrderPlaced, total }: CartDrawerProps) {
+export function CartDrawer({ isOpen, onClose, items, tableId, slug, sig, ts, onUpdateQuantity, onOrderPlaced, total }: CartDrawerProps) {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
 
@@ -23,8 +25,8 @@ export function CartDrawer({ isOpen, onClose, items, tableId, slug, onUpdateQuan
     try {
       setSubmitting(true);
       setError('');
-      const res = await submitOrder(slug, tableId, items, total);
-      onOrderPlaced(res.order_id);
+      const res = await submitOrder(slug, tableId, sig, ts, items, total);
+      onOrderPlaced(res.orderId);
     } catch (err: any) {
       setError(err.message);
     } finally {

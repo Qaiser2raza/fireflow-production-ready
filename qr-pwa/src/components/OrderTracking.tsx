@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { pollOrderStatus } from '../lib/api';
 
-export function OrderTracking({ orderId, onNewOrder }: { orderId: string, onNewOrder: () => void }) {
+export function OrderTracking({ orderId, slug, sig, ts, onNewOrder }: { orderId: string, slug: string, sig?: string, ts?: string, onNewOrder: () => void }) {
   const [statusMsg, setStatusMsg] = useState('Checking order status...');
   const [status, setStatus] = useState('PENDING_APPROVAL');
 
@@ -10,7 +10,7 @@ export function OrderTracking({ orderId, onNewOrder }: { orderId: string, onNewO
 
     const checkStatus = async () => {
       try {
-        const data = await pollOrderStatus(orderId);
+        const data = await pollOrderStatus(orderId, slug, sig || '', ts || '');
         setStatusMsg(data.message);
         setStatus(data.status);
 
@@ -26,7 +26,7 @@ export function OrderTracking({ orderId, onNewOrder }: { orderId: string, onNewO
     interval = setInterval(checkStatus, 5000);
 
     return () => clearInterval(interval);
-  }, [orderId]);
+  }, [orderId, slug, sig, ts]);
 
   return (
     <div className="flex h-screen flex-col items-center justify-center bg-background p-4 text-foreground">

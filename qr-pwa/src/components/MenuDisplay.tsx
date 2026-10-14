@@ -3,7 +3,7 @@ import { fetchMenu, fetchCategories, type MenuItem } from '../lib/api';
 import { Plus } from 'lucide-react';
 import { cn } from '../lib/utils';
 
-export function MenuDisplay({ slug, onAddToCart }: { slug: string, onAddToCart: (item: MenuItem, qty: number) => void }) {
+export function MenuDisplay({ slug, table, sig, ts, onAddToCart }: { slug: string, table: string, sig?: string, ts?: string, onAddToCart: (item: MenuItem, qty: number) => void }) {
   const [items, setItems] = useState<MenuItem[]>([]);
   const [categories, setCategories] = useState<string[]>([]);
   const [activeCategory, setActiveCategory] = useState<string>('');
@@ -11,7 +11,7 @@ export function MenuDisplay({ slug, onAddToCart }: { slug: string, onAddToCart: 
   const [error, setError] = useState('');
 
   useEffect(() => {
-    Promise.all([fetchMenu(slug), fetchCategories(slug)])
+    Promise.all([fetchMenu(slug, table, sig, ts), fetchCategories(slug, table, sig, ts)])
       .then(([menuData, catData]) => {
         const availableItems = menuData.filter(i => i.available);
         setItems(availableItems);
@@ -20,7 +20,7 @@ export function MenuDisplay({ slug, onAddToCart }: { slug: string, onAddToCart: 
       })
       .catch((err) => setError(err.message))
       .finally(() => setLoading(false));
-  }, []);
+  }, [slug, sig, ts]);
 
   if (loading) return <div className="p-8 text-center text-gray-500">Loading menu...</div>;
   if (error) return <div className="p-8 text-center text-red-500">{error}</div>;
