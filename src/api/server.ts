@@ -5490,6 +5490,36 @@ app.get('/api/:table', authMiddleware, tenantAccessMiddleware, async (req, res) 
 // Server Initialization
 const PORT = 3001;
 
+// Graceful shutdown handler
+const shutdown = async (signal: string) => {
+    console.log(`[SHUTDOWN] Received ${signal}, closing server...`);
+
+    // Stop accepting new connections
+    server.close(async () => {
+        console.log('[SHUTDOWN] HTTP server closed');
+
+        // Close Socket.IO
+        io.close(() => {
+            console.log('[SHUTDOWN] Socket.IO closed');
+        });
+
+        // Disconnect Prisma
+        await prisma.$disconnect();
+        console.log('[SHUTDOWN] Prisma disconnected');
+
+        process.exit(0);
+    });
+
+    // Force exit after 10s
+    setTimeout(() => {
+        console.error('[SHUTDOWN] Force exit after timeout');
+        process.exit(1);
+    }, 10000);
+};
+
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));
+
 // Graceful error handler — catches EADDRINUSE and prints fix instructions
 server.on('error', (err: NodeJS.ErrnoException) => {
     if (err.code === 'EADDRINUSE') {

@@ -9,9 +9,30 @@ const isLocalDev = (typeof window !== 'undefined'
     ? /^(localhost|127\.0\.0\.1|::1|0\.0\.0\.0)$/.test(window.location.hostname)
     : true);
 
-const SOCKET_URL = (typeof window !== 'undefined'
-    ? (isLocalDev ? 'http://localhost:3001' : window.location.origin)
-    : 'http://localhost:3001');
+/**
+ * Get the API base URL for Socket.IO connections.
+ * In production, uses PUBLIC_API_URL from build-time env (VITE_API_URL).
+ * Falls back to window.location.origin only for local dev.
+ */
+function getSocketUrl(): string {
+    if (typeof window === 'undefined') {
+        return 'http://localhost:3001';
+    }
+    if (isLocalDev) {
+        return 'http://localhost:3001';
+    }
+    // Production: use the configured API URL (VITE_API_URL at build time)
+    // This should be https://api.fireflow.pk in production
+    const apiUrl = import.meta.env.VITE_API_URL;
+    if (apiUrl) {
+        return apiUrl;
+    }
+    // Fallback (should not happen in production)
+    console.warn('[SOCKET.IO] VITE_API_URL not set, falling back to window.location.origin');
+    return window.location.origin;
+}
+
+const SOCKET_URL = getSocketUrl();
 
 class SocketIOClient {
     private socket: Socket | null = null;

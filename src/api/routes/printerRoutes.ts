@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { PrinterService } from '../services/PrinterService';
 import { requireRole } from '../middleware/authMiddleware';
 import { buildTableQRUrl } from '../services/qr/QRTableSignature';
-import { getQrTableSecret, getPublicApiUrl } from '../../config/env';
+import { getQrTableSecret, getPublicMenuUrl } from '../../config/env';
 
 const router = Router();
 const printerSchema = z.object({
@@ -171,7 +171,7 @@ router.post('/print-table-qr', async (req, res) => {
             return res.status(400).json({ error: 'Table must have a numeric name for QR' });
         }
 
-        const baseUrl = getPublicApiUrl();
+        const baseUrl = getPublicMenuUrl();
         const qrUrl = buildTableQRUrl(
             baseUrl,
             restaurant.slug,

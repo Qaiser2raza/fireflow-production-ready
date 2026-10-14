@@ -79,13 +79,23 @@ const envSchema = z.object({
   SMTP_FROM_NAME: z.string().optional(),
   // Required in production: the public base URL used for rendering
   // verification links. Must NOT silently fall back to localhost.
+  // ──────────────────────────────────────────────────────────────
+  // Public URLs (Task 06 + Cloud Deployment Preflight corrections)
+  // ──────────────────────────────────────────────────────────────
+  // Public API URL used for email verification links, webhooks, etc.
+  // Must NOT be localhost in production.
   PUBLIC_API_URL: z.string().url('PUBLIC_API_URL must be a valid URL').optional(),
+  // Public Menu URL used for customer-facing QR codes.
+  // Separate from PUBLIC_API_URL so QR codes point to menu.fireflow.pk
+  // while API calls go to api.fireflow.pk.
+  PUBLIC_MENU_URL: z.string().url('PUBLIC_MENU_URL must be a valid URL').optional(),
   // Delivery timing (seconds)
   EMAIL_MAX_ATTEMPTS: z.string().regex(/^\d+$/, 'EMAIL_MAX_ATTEMPTS must be a number').default('5'),
   EMAIL_INITIAL_BACKOFF_SEC: z.string().regex(/^\d+$/, 'EMAIL_INITIAL_BACKOFF_SEC must be a number').default('30'),
   EMAIL_MAX_BACKOFF_SEC: z.string().regex(/^\d+$/, 'EMAIL_MAX_BACKOFF_SEC must be a number').default('3600'),
   // HMAC key for recipient_hash in audit logs (server-side only, never logged)
   AUDIT_HMAC_KEY: z.string().optional(),
+
   // ──────────────────────────────────────────────────────────────
   // QR table signature (Task 06)
   // ──────────────────────────────────────────────────────────────
@@ -94,9 +104,9 @@ const envSchema = z.object({
   // default is generated so signing/verification is exercised.
    QR_TABLE_SECRET: z.string().optional(),
 
-   // ──────────────────────────────────────────────────────────────
-   // CORS / Browser device auth (Task 07c)
-   // ──────────────────────────────────────────────────────────────
+  // ──────────────────────────────────────────────────────────────
+  // CORS / Browser device auth (Task 07c)
+  // ──────────────────────────────────────────────────────────────
    // Comma-separated list of allowed origins for credentialed cross-origin requests.
    // In dev/test, defaults to localhost origins. In production, must be set explicitly.
    ALLOWED_ORIGINS: z.string().optional(),
@@ -188,6 +198,18 @@ export function validateEnv(): EnvConfig {
           'QR_TABLE_SECRET is required in production for secure QR tenant routing (Task 06).'
         );
       }
+      // PUBLIC_MENU_URL is required in production for customer-facing QR codes.
+      if (!finalConfig.PUBLIC_MENU_URL) {
+        throw new Error(
+          'PUBLIC_MENU_URL is required in production for customer-facing QR codes.'
+        );
+      }
+      // PUBLIC_MENU_URL must not be localhost in production.
+      if (finalConfig.PUBLIC_MENU_URL.includes('localhost') || finalConfig.PUBLIC_MENU_URL.includes('127.0.0.1')) {
+        throw new Error(
+          'PUBLIC_MENU_URL must not be localhost or 127.0.0.1 in production.'
+        );
+      }
     }
     if (finalConfig.EMAIL_PROVIDER === 'smtp' && !finalConfig.SMTP_HOST) {
       throw new Error('SMTP_HOST is required when EMAIL_PROVIDER=smtp');
@@ -275,6 +297,13 @@ export const getPublicApiUrl = (): string => {
     throw new Error('PUBLIC_API_URL is not configured');
   }
   return config.PUBLIC_API_URL.replace(/\/$/, '');
+};
+
+export const getPublicMenuUrl = (): string => {
+  if (!config.PUBLIC_MENU_URL) {
+    throw new Error('PUBLIC_MENU_URL is not configured');
+  }
+  return config.PUBLIC_MENU_URL.replace(/\/$/, '');
 };
 
 export const getAuditHmacKey = (): string => {

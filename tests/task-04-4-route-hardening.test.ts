@@ -538,6 +538,7 @@ async function productionLockoutTest(): Promise<void> {
     SMTP_PORT: '587',
     SMTP_FROM: 'no-reply@example.com',
     PUBLIC_API_URL: 'https://example.com',
+    PUBLIC_MENU_URL: 'https://menu.example.com',
     AUDIT_HMAC_KEY: 'test-audit-key-not-for-production-use-only-32+chars',
     QR_TABLE_SECRET: 'test-qr-secret-not-for-production-use-only',
   };
@@ -609,6 +610,41 @@ async function productionLockoutTest(): Promise<void> {
   } finally {
     child.kill();
   }
+}
+
+// ── Production startup fails without PUBLIC_MENU_URL ────────────────────
+
+async function productionMissingPublicMenuUrlTest(): Promise<void> {
+  console.log('\n--- 14b. Production startup fails without PUBLIC_MENU_URL ---');
+
+  const env = {
+    ...process.env,
+    NODE_ENV: 'production',
+    FIREFLOW_PLATFORM_JWT_SECRET: 'test-key-not-for-production-use-only-32chars!',
+    EMAIL_PROVIDER: 'smtp',
+    SMTP_HOST: 'localhost',
+    SMTP_PORT: '587',
+    SMTP_FROM: 'no-reply@example.com',
+    PUBLIC_API_URL: 'https://example.com',
+    // PUBLIC_MENU_URL intentionally omitted
+    AUDIT_HMAC_KEY: 'test-audit-key-not-for-production-use-only-32+chars',
+    QR_TABLE_SECRET: 'test-qr-secret-not-for-production-use-only',
+  };
+  const child = spawn(process.execPath, ['--import', 'tsx', 'src/api/server.ts'], {
+    env,
+    stdio: ['pipe', 'pipe', 'pipe'],
+    cwd: REPO,
+  });
+
+  let output = '';
+  child.stdout?.on('data', (data) => { output += data.toString(); });
+  child.stderr?.on('data', (data) => { output += data.toString(); });
+  child.on('exit', (code) => { output += `[process exited with code ${code}]`; });
+
+  // Wait for process to exit (should fail fast on validation)
+  await new Promise((resolve) => child.on('exit', resolve));
+
+  assert('server fails to start without PUBLIC_MENU_URL', output.includes('PUBLIC_MENU_URL is required in production'), output.slice(-500));
 }
 
 // ── Public menu_categories hardening ──────────────────────────────────
@@ -752,6 +788,7 @@ async function main(): Promise<void> {
   devResetGuardTests();
   prodAbsenceTests();
   await productionLockoutTest();
+  await productionMissingPublicMenuUrlTest();
   await menuCategoriesTests();
   await qrStatusUnknownVsForeignTest();
   console.log(`\nRESULT: ${passed} passed, ${failed} failed`);
