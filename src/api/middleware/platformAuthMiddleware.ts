@@ -31,21 +31,15 @@ export async function platformAuthMiddleware(
 
     let platformUser: PlatformUser | null = null;
 
+    // FireFlow platform JWT is the sole authority for platform auth.
+    // The Supabase fallback branch was dead: verifySupabaseToken could only
+    // ever return null because supabase_id is never written by any code path,
+    // so getUserBySupabaseId could never resolve. Removed in Cloud Cutover 1.
     const fireflowResult = platformJwtService.verifyToken(token);
     if (fireflowResult.valid && fireflowResult.payload) {
       const sessionUser = await platformAuthService.validateSession(fireflowResult.payload.jti);
       if (sessionUser) {
         platformUser = sessionUser;
-      }
-    }
-
-    if (!platformUser) {
-      const supabaseVerified = await platformAuthService.verifySupabaseToken(token);
-      if (supabaseVerified && supabaseVerified.sub) {
-        const mappedUser = await platformAuthService.getUserBySupabaseId(supabaseVerified.sub);
-        if (mappedUser) {
-          platformUser = mappedUser;
-        }
       }
     }
 

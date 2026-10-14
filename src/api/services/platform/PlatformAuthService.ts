@@ -1,27 +1,9 @@
 // src/api/services/platform/PlatformAuthService.ts
 import crypto from 'crypto';
 import bcrypt from 'bcrypt';
-import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import { platformJwtService } from './PlatformJwtService';
 import { passwordResetService, ResetTokenResult } from './PasswordResetService';
-import { config } from '../../../config/env';
 import { prisma } from '../../../shared/lib/prisma';
-
-let supabaseClient: SupabaseClient | null = null;
-
-function getSupabaseClient(): SupabaseClient | null {
-  if (supabaseClient) return supabaseClient;
-  const url = config.SUPABASE_URL;
-  const key = config.SUPABASE_SERVICE_KEY;
-  if (!url || !key) {
-    console.error('[PLATFORM_AUTH] SUPABASE_URL and SUPABASE_SERVICE_KEY are required for platform authentication');
-    return null;
-  }
-  supabaseClient = createClient(url, key, {
-    auth: { autoRefreshToken: false, persistSession: false, detectSessionInUrl: false },
-  });
-  return supabaseClient;
-}
 
 export type PlatformRole = 'PLATFORM_OWNER' | 'SUPPORT_ENGINEER' | 'SUPPORT_AGENT';
 export type AccountStatus = 'ACTIVE' | 'LOCKED' | 'SUSPENDED';
@@ -534,45 +516,20 @@ export class PlatformAuthService {
     });
   }
 
-  async getUserBySupabaseId(supabaseId: string): Promise<PlatformUser | null> {
-    const user = await prisma.platform_users.findFirst({
-      where: { supabase_id: supabaseId },
-    });
-
-    if (!user) {
-      return null;
-    }
-
-    return {
-      id: user.id,
-      email: user.email,
-      email_verified: user.email_verified,
-      supabase_id: user.supabase_id ?? undefined,
-      name: user.name,
-      role: user.role as PlatformRole,
-      status: user.status as AccountStatus,
-      locked_until: user.locked_until ?? undefined,
-      failed_login_count: user.failed_login_count,
-      must_change_password: user.must_change_password,
-      last_login: user.last_login ?? undefined,
-      created_at: user.created_at,
-      updated_at: user.updated_at,
-    };
+  async getUserBySupabaseId(_supabaseId: string): Promise<PlatformUser | null> {
+    // Cloud Cutover 1: this method is dead — supabase_id is never written by any
+    // code path, so it can only ever return null. Retained as a typed stub so
+    // external callers (if any) don't break at compile time, but it no longer
+    // touches Supabase.
+    return null;
   }
 
-  async verifySupabaseToken(token: string): Promise<{ sub?: string } | null> {
-    const client = getSupabaseClient();
-    if (!client) return null;
-
-    try {
-      const { data, error } = await client.auth.getUser(token);
-      if (error || !data.user) {
-        return null;
-      }
-      return { sub: data.user.id };
-    } catch {
-      return null;
-    }
+  async verifySupabaseToken(_token: string): Promise<{ sub?: string } | null> {
+    // Cloud Cutover 1: Supabase auth was a dead fallback branch in
+    // platformAuthMiddleware. Local platform JWT is the sole authority.
+    // This method is retained as a typed stub returning null so existing
+    // callers (if any) get a clean 401 rather than a crash.
+    return null;
   }
 
   async createPlatformRefreshToken(platformUserId: string, userAgent?: string, sessionJti?: string): Promise<{ token: string; familyId: string; sessionJti: string }> {
