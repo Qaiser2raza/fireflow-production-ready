@@ -160,6 +160,40 @@ async function runTests(): Promise<void> {
         await cleanup();
     }
 
+    console.log('\n--- concurrent replays of the same token leave exactly one success ---');
+    {
+        const f = await makeFixture();
+        const { token } = await EmailVerificationService.createVerificationEmail(f.email, f.staffId, f.restaurantId);
+
+        const CONCURRENCY = 8;
+        const results = await Promise.all(
+            Array.from({ length: CONCURRENCY }, () => EmailVerificationService.verifyToken(token))
+        );
+
+        const successes = results.filter((r) => r.valid === true);
+        const failures = results.filter((r) => r.valid === false);
+
+        assert('exactly one concurrent replay succeeds', successes.length === 1, String(successes.length));
+        assert('every other concurrent replay fails', failures.length === CONCURRENCY - 1, String(failures.length));
+        assert('all failures report already_used', failures.every((r) => r.error === 'Verification token has already been used'));
+
+        const row = await prisma.email_verification_tokens.findUnique({ where: { token } });
+        assert('the token row is marked used', row?.used === true);
+
+        const successAudits = await prisma.audit_logs.count({
+            where: { entity_id: row!.id, action_type: 'EMAIL_VERIFICATION_SUCCEEDED' },
+        });
+        assert('exactly one success audit row is written', successAudits === 1, String(successAudits));
+
+        const failAudits = await prisma.audit_logs.count({
+            where: { entity_id: row!.id, action_type: 'EMAIL_VERIFICATION_FAILED' },
+        });
+        assert('every concurrent failure is audited', failAudits === CONCURRENCY - 1, String(failAudits));
+
+        assert('no live token remains after the race', (await unusedTokens(f.email)).length === 0);
+        await cleanup();
+    }
+
     console.log('\n--- a caller-supplied transaction joins the same lock ---');
     {
         const f = await makeFixture();

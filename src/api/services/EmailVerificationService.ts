@@ -187,87 +187,118 @@ export class EmailVerificationService {
     }
 
     const trimmed = token.trim();
-    const record = await prisma.email_verification_tokens.findUnique({
-      where: { token: trimmed },
-    });
+    const now = new Date();
 
-    if (!record) {
-      await prisma.audit_logs.create({
-        data: {
-          action_type: 'EMAIL_VERIFICATION_FAILED',
-          entity_type: 'email_verification_token',
-          details: {
-            reason: 'unknown_token',
+    return await prisma.$transaction(async (tx) => {
+      const record = await tx.email_verification_tokens.findUnique({
+        where: { token: trimmed },
+      });
+
+      if (!record) {
+        await tx.audit_logs.create({
+          data: {
+            action_type: 'EMAIL_VERIFICATION_FAILED',
+            entity_type: 'email_verification_token',
+            details: {
+              reason: 'unknown_token',
+            },
           },
-        },
-      }).catch(() => {});
-      return { valid: false, error: 'Invalid or unknown verification token' };
-    }
+        }).catch(() => {});
+        return { valid: false, error: 'Invalid or unknown verification token' };
+      }
 
-    if (record.used) {
+      if (record.used) {
+        const recipientHash = await hmac(record.email);
+        await tx.audit_logs.create({
+          data: {
+            restaurant_id: record.restaurant_id || undefined,
+            staff_id: record.staff_id || undefined,
+            action_type: 'EMAIL_VERIFICATION_FAILED',
+            entity_type: 'email_verification_token',
+            entity_id: record.id,
+            details: {
+              recipient_hash: recipientHash,
+              reason: 'already_used',
+              template: 'email_verification',
+            },
+          },
+        });
+        return { valid: false, error: 'Verification token has already been used' };
+      }
+
+      if (now > record.expires_at) {
+        const recipientHash = await hmac(record.email);
+        await tx.audit_logs.create({
+          data: {
+            restaurant_id: record.restaurant_id || undefined,
+            staff_id: record.staff_id || undefined,
+            action_type: 'EMAIL_VERIFICATION_FAILED',
+            entity_type: 'email_verification_token',
+            entity_id: record.id,
+            details: {
+              recipient_hash: recipientHash,
+              reason: 'expired',
+              template: 'email_verification',
+            },
+          },
+        });
+        return { valid: false, error: 'Verification token has expired (48-hour limit)' };
+      }
+
+      // Atomic single-use claim: only the request that flips used:false→true
+      // may proceed. A concurrent replay finds used:true (or an expired row)
+      // and gets count 0, so it is rejected instead of also verifying.
+      const claim = await tx.email_verification_tokens.updateMany({
+        where: {
+          id: record.id,
+          used: false,
+          expires_at: { gt: now },
+        },
+        data: { used: true },
+      });
+
+      if (claim.count === 0) {
+        // Another concurrent request claimed this token first.
+        const recipientHash = await hmac(record.email);
+        await tx.audit_logs.create({
+          data: {
+            restaurant_id: record.restaurant_id || undefined,
+            staff_id: record.staff_id || undefined,
+            action_type: 'EMAIL_VERIFICATION_FAILED',
+            entity_type: 'email_verification_token',
+            entity_id: record.id,
+            details: {
+              recipient_hash: recipientHash,
+              reason: 'already_used',
+              template: 'email_verification',
+            },
+          },
+        });
+        return { valid: false, error: 'Verification token has already been used' };
+      }
+
+      // We won the claim. Record the success audit and return the snapshot we took.
       const recipientHash = await hmac(record.email);
-      await prisma.audit_logs.create({
+      await tx.audit_logs.create({
         data: {
           restaurant_id: record.restaurant_id || undefined,
           staff_id: record.staff_id || undefined,
-          action_type: 'EMAIL_VERIFICATION_FAILED',
+          action_type: 'EMAIL_VERIFICATION_SUCCEEDED',
           entity_type: 'email_verification_token',
           entity_id: record.id,
           details: {
             recipient_hash: recipientHash,
-            reason: 'already_used',
             template: 'email_verification',
           },
         },
       });
-      return { valid: false, error: 'Verification token has already been used' };
-    }
 
-    if (new Date() > record.expires_at) {
-      const recipientHash = await hmac(record.email);
-      await prisma.audit_logs.create({
-        data: {
-          restaurant_id: record.restaurant_id || undefined,
-          staff_id: record.staff_id || undefined,
-          action_type: 'EMAIL_VERIFICATION_FAILED',
-          entity_type: 'email_verification_token',
-          entity_id: record.id,
-          details: {
-            recipient_hash: recipientHash,
-            reason: 'expired',
-            template: 'email_verification',
-          },
-        },
-      });
-      return { valid: false, error: 'Verification token has expired (48-hour limit)' };
-    }
-
-    // Atomically mark token as used
-    await prisma.email_verification_tokens.update({
-      where: { id: record.id },
-      data: { used: true },
+      return {
+        valid: true,
+        email: record.email,
+        staffId: record.staff_id,
+        restaurantId: record.restaurant_id,
+      };
     });
-
-    const recipientHash = await hmac(record.email);
-    await prisma.audit_logs.create({
-      data: {
-        restaurant_id: record.restaurant_id || undefined,
-        staff_id: record.staff_id || undefined,
-        action_type: 'EMAIL_VERIFICATION_SUCCEEDED',
-        entity_type: 'email_verification_token',
-        entity_id: record.id,
-        details: {
-          recipient_hash: recipientHash,
-          template: 'email_verification',
-        },
-      },
-    });
-
-    return {
-      valid: true,
-      email: record.email,
-      staffId: record.staff_id,
-      restaurantId: record.restaurant_id,
-    };
   }
 }
