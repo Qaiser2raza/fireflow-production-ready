@@ -13,19 +13,40 @@ function assert(name: string, condition: boolean, expected: string, actual: stri
     else { console.log(`  FAIL: ${name} — expected ${expected}, got ${actual}`); failed++; }
 }
 
+const STAFF_PASSWORD = 'TestPass1!'; // M035: login now requires email+password
+
 async function makeStaff(restaurantId: string, name: string, role: string, pin: string) {
-    const hash = await import('bcrypt').then(bcrypt => bcrypt.hash(pin, 10));
-    return prisma.staff.create({ data: { restaurant_id: restaurantId, name, role, hashed_pin: hash, pin: '' } });
+    const bcrypt = await import('bcrypt');
+    const pinHash = await bcrypt.hash(pin, 10);
+    const passwordHash = await bcrypt.hash(STAFF_PASSWORD, 12);
+    const email = `f03-${role.toLowerCase()}-${Date.now()}-${Math.random().toString(36).slice(2)}@test.local`;
+    const staff = await prisma.staff.create({
+        data: {
+            restaurant_id: restaurantId,
+            name,
+            role,
+            hashed_pin: pinHash,
+            pin: '',
+            email,
+            password_hash: passwordHash,
+            is_email_verified: true,
+            status: 'active',
+        }
+    });
+    return { ...staff, email };
 }
 
-async function login(restaurantId: string, pin: string) {
+async function login(staffEmail: string) {
     const res = await fetch(`${BASE}/auth/login`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ restaurant_id: restaurantId, pin })
+        body: JSON.stringify({ email: staffEmail, password: STAFF_PASSWORD })
     });
     const data: any = await res.json();
-    return data.tokens?.access_token || data.access_token;
+    if (!data.tokens?.access_token && !data.accessToken) {
+        throw new Error(`Login failed for ${staffEmail}: ${JSON.stringify(data)}`);
+    }
+    return data.tokens?.access_token || data.accessToken;
 }
 
 async function patchOrder(orderId: string, body: object, token: string) {
@@ -46,7 +67,7 @@ async function setup() {
         data: { restaurant_id: rid, order_type: 'TAKEAWAY', tax_enabled: true, tax_rate: 10, tax_type: 'EXCLUSIVE', svc_enabled: false, svc_rate: 0, delivery_fee: 0, discount_max: 100 }
     });
     const manager = await makeStaff(rid, 'Void Manager', 'MANAGER', '111111');
-    const token = await login(rid, '111111');
+    const token = await login(manager.email);
     return { rid, manager, token };
 }
 

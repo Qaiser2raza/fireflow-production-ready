@@ -21,17 +21,31 @@ function assert(name: string, cond: boolean, expected: string, actual: string) {
 
 const PINS = { manager: '111111', waiter: '222222', managerB: '333333' };
 
+const STAFF_PASSWORD = 'TestPass1!'; // M035: login now requires email+password
+
 async function makeStaff(restaurantId: string, name: string, role: string, pin: string) {
+    const email = `m020-${role.toLowerCase()}-${Date.now()}-${Math.random().toString(36).slice(2)}@test.local`;
     const staff = await prisma.staff.create({
-        data: { restaurant_id: restaurantId, name, role: role as any, pin: '', hashed_pin: await bcrypt.hash(pin, 12), status: 'active' },
+        data: {
+            restaurant_id: restaurantId,
+            name,
+            role: role as any,
+            pin: '',
+            hashed_pin: await bcrypt.hash(pin, 12),
+            password_hash: await bcrypt.hash(STAFF_PASSWORD, 12),
+            email,
+            is_email_verified: true,
+            status: 'active',
+        },
     });
     const res = await fetch(`${BASE}/auth/login`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ pin, restaurant_id: restaurantId, staff_name: name }),
+        body: JSON.stringify({ email, password: STAFF_PASSWORD }),
     });
     const data: any = await res.json();
-    if (res.status !== 200) throw new Error(`login failed for ${name}`);
-    return { staff, token: data.tokens.access_token };
+    if (res.status !== 200) throw new Error(`login failed for ${name}: ${JSON.stringify(data)}`);
+    const token = data.tokens?.access_token || data.accessToken;
+    return { staff, token };
 }
 
 async function seedCOA(restaurantId: string) {
