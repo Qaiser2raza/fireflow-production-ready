@@ -1,6 +1,9 @@
 import { orders, Prisma, TaxType } from '@prisma/client';
 import { IOrderService, CreateOrderDTO, UpdateOrderDTO } from './IOrderService.js';
 import { prisma } from '../../../shared/lib/prisma';
+import { AccountingService } from '../AccountingService';
+
+const accounting = new AccountingService();
 
 export abstract class BaseOrderService implements IOrderService {
     
@@ -181,6 +184,9 @@ export abstract class BaseOrderService implements IOrderService {
                 const isPaid = currentOrder.payment_status === 'PAID';
 
                 if (data.status === 'CANCELLED') {
+                    if (currentOrder.status === 'DELIVERED' || currentOrder.status === 'CLOSED') {
+                        throw new Error(`Cannot cancel: order is already ${currentOrder.status.toLowerCase()}`);
+                    }
                     if (hasFireBatches) {
                         throw new Error('Cannot cancel: order has been sent to kitchen');
                     }
@@ -292,6 +298,22 @@ export abstract class BaseOrderService implements IOrderService {
                 where: { id },
                 data: orderUpdatePayload
             });
+
+            // Reverse any provisional rider liability created at dispatch when a
+            // delivery order is cancelled before delivery. Cancellation is only
+            // permitted for unpaid orders (guarded above), so this never touches
+            // a completed settlement. The reversal is idempotent: if no
+            // provisional entry exists it is a no-op, so a second call cannot
+            // double-reverse.
+            if (data.status === 'CANCELLED' && currentOrder.assigned_driver_id) {
+                await accounting.reverseProvisionRiderDebt({
+                    restaurantId: currentOrder.restaurant_id,
+                    riderId: currentOrder.assigned_driver_id,
+                    orderId: id,
+                    orderNumber: String(currentOrder.order_number || id.slice(-6)),
+                    processedBy: (data as any).authorized_by || (data as any).manager_id || null,
+                }, tx);
+            }
 
             if (data.status === 'VOIDED') {
                 await tx.outbox.create({

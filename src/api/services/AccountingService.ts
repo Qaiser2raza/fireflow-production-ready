@@ -4,7 +4,7 @@ import { prisma } from '../../shared/lib/prisma';
 import { toUTCRange } from '../../shared/utils/dateUtils';
 
 export type TransactionType = 'DEBIT' | 'CREDIT';
-export type ReferenceType = 'ORDER' | 'SETTLEMENT' | 'PAYOUT' | 'STOCK_IN' | 'OPENING_BALANCE' | 'ADJUSTMENT' | 'RIDER_SHIFT' | 'VOID_ORDER' | 'REFUND';
+export type ReferenceType = 'ORDER' | 'SETTLEMENT' | 'PAYOUT' | 'STOCK_IN' | 'OPENING_BALANCE' | 'ADJUSTMENT' | 'RIDER_SHIFT' | 'VOID_ORDER' | 'REFUND' | 'ORDER_REVERSAL';
 
 export interface LedgerEntryData {
     restaurantId: string;
@@ -240,6 +240,120 @@ export class AccountingService {
             referenceId: data.orderId,
             description: `[PROVISIONAL] Rider liability at dispatch — Order #${data.orderNumber}`,
             processedBy: data.processedBy
+        }, db);
+    }
+
+    /**
+     * Reverses a provisional rider liability when a delivery fails or is
+     * cancelled BEFORE successful delivery. The provisional DEBIT created by
+     * recordProvisionRiderDebt is cleared by posting an equal CREDIT to the
+     * rider account, keyed to the same order so the pair is auditable.
+     *
+     * Idempotent: a second call on the same order finds the existing reversal
+     * and returns without writing again. Reversals are append-only; the
+     * original provisional DEBIT is never edited (immutability).
+     *
+     * Scope: only reverses a provisional entry that actually exists. A
+     * completed delivery's settlement is unaffected because its sale-side
+     * entries are keyed to a different reference_type and this method only
+     * touches provisional ORDER entries.
+     */
+    async reverseProvisionRiderDebt(data: {
+        restaurantId: string;
+        riderId: string;
+        orderId: string;
+        orderNumber: string;
+        processedBy?: string;
+    }, tx?: any): Promise<any> {
+        if (!tx) {
+            return await prisma.$transaction(async (innerTx) => {
+                return await this.reverseProvisionRiderDebt(data, innerTx);
+            });
+        }
+        const db = tx;
+
+        // Guard: Do not reverse if the order has been successfully delivered,
+        // closed/settled, or paid. Genuine customer cash and completed
+        // deliveries must never be reversed via provisional debt reversal.
+        const order = await db.orders.findFirst({
+            where: {
+                id: data.orderId,
+                restaurant_id: data.restaurantId,
+            },
+            select: { status: true, payment_status: true },
+        });
+        if (order && (order.status === 'DELIVERED' || order.status === 'CLOSED' || order.payment_status === 'PAID')) {
+            return null;
+        }
+
+        // Also guard against existing genuine paid transactions
+        const paidTx = await db.transactions.findFirst({
+            where: {
+                order_id: data.orderId,
+                status: 'PAID',
+            },
+        });
+        if (paidTx) {
+            return null;
+        }
+
+        // 1. Find the provisional DEBIT that must be reversed, AND lock it for
+        //    the life of the caller's transaction. It is the entry created at
+        //    dispatch: reference_type='ORDER', reference_id=orderId,
+        //    account_id=riderId, transaction_type='DEBIT', description
+        //    contains '[PROVISIONAL]'. If it does not exist, there is nothing to
+        //    reverse — return without error (idempotent, safe to call twice).
+        //
+        //    The FOR UPDATE lock is what makes concurrent requests safe. A plain
+        //    pre-insert findFirst is NOT enough: two simultaneous
+        //    failure/cancellation requests can both read "no reversal yet"
+        //    before either commits and then both post a CREDIT. Locking the
+        //    provisional row serializes them — the second caller blocks until
+        //    the first commits, and its subsequent idempotency check then sees
+        //    the reversal the first caller wrote. This reuses the same
+        //    SELECT … FOR UPDATE pattern postCustomerLedger uses for running
+        //    balances, and needs no schema change.
+        const provisionalRows: any[] = await db.$queryRaw`
+            SELECT * FROM ledger_entries
+            WHERE restaurant_id = ${data.restaurantId}::uuid
+              AND reference_id = ${data.orderId}
+              AND reference_type = 'ORDER'
+              AND account_id = ${data.riderId}::uuid
+              AND transaction_type = 'DEBIT'
+              AND strpos(description, '[PROVISIONAL]') > 0
+            LIMIT 1
+            FOR UPDATE
+        `;
+        const provisional = provisionalRows[0] || null;
+        if (!provisional) return null;
+
+        // 2. Idempotency: a reversal already posted for this order means the
+        //    liability was already cleared. Return it without writing again.
+        //    Safe to rely on a plain read here because step 1 already holds the
+        //    provisional row lock, so any concurrent caller that reaches this
+        //    point has already waited for the earlier reversal to commit.
+        const existingReversal = await db.ledger_entries.findFirst({
+            where: {
+                restaurant_id: data.restaurantId,
+                reference_id: data.orderId,
+                reference_type: 'ORDER_REVERSAL',
+                account_id: data.riderId,
+                transaction_type: 'CREDIT',
+            },
+        });
+        if (existingReversal) return existingReversal;
+
+        // 3. Post the reversal CREDIT. This mirrors the provisional DEBIT in
+        //    amount so the rider's net liability for this order returns to zero.
+        return await this.createLedgerEntry({
+            restaurantId: data.restaurantId,
+            accountId: data.riderId,
+            transactionType: 'CREDIT',
+            amount: provisional.amount,
+            referenceType: 'ORDER_REVERSAL',
+            referenceId: data.orderId,
+            description: `[REVERSAL] Provisional rider liability reversed — Order #${data.orderNumber}`,
+            processedBy: data.processedBy,
         }, db);
     }
 

@@ -375,6 +375,13 @@ router.post('/orders/:orderId/mark-failed', async (req, res) => {
 
             if (!order) throw new Error('Order not found or unauthorized');
 
+            if (order.status === 'DELIVERED' || order.status === 'CLOSED') {
+                throw new Error(`Cannot mark ${order.status.toLowerCase()} order as failed`);
+            }
+            if (order.payment_status === 'PAID') {
+                throw new Error('Cannot mark paid order as failed');
+            }
+
             // Update order: Reset status to READY and unlink driver/shift
             const updatedOrder = await tx.orders.update({
                 where: { id: orderId },
@@ -400,6 +407,21 @@ router.post('/orders/:orderId/mark-failed', async (req, res) => {
                 });
             }
 
+            // Reverse any provisional rider liability created at dispatch. This
+            // only fires when the order was actually assigned (assigned_driver_id
+            // was set, which is what recordProvisionRiderDebt keys on); if no
+            // provisional entry exists the method is a no-op, so a second call
+            // cannot double-reverse.
+            if (order.assigned_driver_id) {
+                await accounting.reverseProvisionRiderDebt({
+                    restaurantId: req.restaurantId!,
+                    riderId: order.assigned_driver_id,
+                    orderId,
+                    orderNumber: String((order as any).order_number || orderId.slice(-6)),
+                    processedBy
+                }, tx);
+            }
+
             // Create audit log
             await tx.audit_logs.create({
                 data: {
@@ -407,7 +429,10 @@ router.post('/orders/:orderId/mark-failed', async (req, res) => {
                     entity_type: 'ORDER',
                     entity_id: orderId,
                     staff_id: processedBy,
-                    details: { reason }
+                    details: {
+                        reason,
+                        provisional_debt_reversed: order.assigned_driver_id ? true : false
+                    }
                 }
             });
 
