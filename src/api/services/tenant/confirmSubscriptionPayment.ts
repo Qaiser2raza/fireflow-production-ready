@@ -23,8 +23,11 @@
  * boundary. There is still exactly one implementation of the status rules.
  */
 import type { PrismaClient, SubscriptionStatus } from '@prisma/client';
-import crypto from 'crypto';
 import { setSubscriptionStatusInTransaction } from './setSubscriptionStatus';
+import { invalidateTenantAccessCache } from './tenantAccessCache';
+
+const UUID_PATTERN =
+  /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 
 export const MANUAL_PAYMENT_METHODS = [
   'BANK_TRANSFER',
@@ -66,8 +69,18 @@ export interface ConfirmSubscriptionPaymentInput {
   amount: number | string;
   paymentMethod: ManualPaymentMethod | string;
   periodDays: ManualPaymentPeriodDays | number;
-  /** Optional bank/transaction reference; also the duplicate-protection key. */
+  /**
+   * The bank/transaction reference, and the ONLY duplicate-protection key.
+   *
+   * Task 04d: required for a new payment. The `manual:<uuid>` fallback is gone —
+   * it invented a fresh key on every call, so a double-clicked confirm extended the
+   * subscription twice. The legacy `/api/super-admin/payments/verify` path has no
+   * reference to give because it confirms an EXISTING proof row, so it passes
+   * `paymentId` instead. Exactly one of the two must be supplied.
+   */
   transactionRef?: string | null;
+  /** Confirm an existing pending payment row instead of supplying a reference. */
+  paymentId?: string | null;
   note?: string | null;
   /** Free-text pointer to proof held elsewhere (WhatsApp thread, receipt no). */
   proofReference?: string | null;
@@ -204,6 +217,25 @@ export async function confirmSubscriptionPayment(
   const proofReference = optionalText(input.proofReference, 500, 'proofReference');
   const paidOn = parsePaymentDate(input.paymentDate, now) ?? now;
 
+  // Task 04d: exactly one key must identify the payment. Without either one there
+  // is nothing to make a second confirmation of the same payment a duplicate, so
+  // the request is refused instead of silently granting a second period.
+  const existingPaymentId = optionalText(input.paymentId, 64, 'paymentId');
+  if (!transactionRef && !existingPaymentId) {
+    throw new ConfirmPaymentError(
+      'INVALID_INPUT',
+      400,
+      'transactionRef is required: the bank/transaction reference is what makes a repeat confirmation a duplicate'
+    );
+  }
+  if (transactionRef && existingPaymentId) {
+    throw new ConfirmPaymentError(
+      'INVALID_INPUT',
+      400,
+      'Provide either transactionRef or paymentId, not both'
+    );
+  }
+
   // Everything below is ONE transaction: the tenant read (so the period is
   // computed from the state this confirmation actually sees), the duplicate
   // guard, the payment row, the authoritative status change and its event.
@@ -223,17 +255,38 @@ export async function confirmSubscriptionPayment(
       // never inserted alongside. A second confirmation of an already verified
       // payment is refused outright, because activating on it would silently grant
       // a second period for a single payment.
-      let existing: { id: string; status: string } | null = null;
+      let existing: { id: string; status: string; transaction_id: string; restaurant_id: string } | null = null;
       if (transactionRef) {
         existing = await tx.subscription_payments.findUnique({
           where: { transaction_id: transactionRef },
-          select: { id: true, status: true },
+          select: { id: true, status: true, transaction_id: true, restaurant_id: true },
         });
         if (existing && existing.status === 'verified') {
           throw new ConfirmPaymentError(
             'DUPLICATE_PAYMENT',
             409,
             `A verified payment already exists for reference ${transactionRef}`
+          );
+        }
+      } else if (existingPaymentId) {
+        // Confirming an existing proof row (legacy verify endpoint). It keeps the
+        // reference it was created with, and a second call on the same row is the
+        // duplicate.
+        existing = await tx.subscription_payments.findUnique({
+          where: { id: existingPaymentId },
+          select: { id: true, status: true, transaction_id: true, restaurant_id: true },
+        });
+        if (!existing) {
+          throw new ConfirmPaymentError('PAYMENT_NOT_FOUND', 404, 'Payment not found');
+        }
+        if (existing.restaurant_id !== restaurant.id) {
+          throw new ConfirmPaymentError('PAYMENT_NOT_FOUND', 404, 'Payment not found');
+        }
+        if (existing.status === 'verified') {
+          throw new ConfirmPaymentError(
+            'DUPLICATE_PAYMENT',
+            409,
+            `Payment ${existing.id} is already verified`
           );
         }
       }
@@ -276,13 +329,16 @@ export async function confirmSubscriptionPayment(
         });
         paymentId = updated.id;
       } else {
+        // Reached only on the reference path, so `transactionRef` is always the
+        // real bank/transaction reference here. There is no generated key: an
+        // invented one would make every repeat of the same payment look new.
+        if (!transactionRef) {
+          throw new ConfirmPaymentError('INVALID_INPUT', 400, 'transactionRef is required');
+        }
         const created = await tx.subscription_payments.create({
           data: {
             ...pendingData,
-            // A manual confirmation without a bank reference still needs a value
-            // for the UNIQUE column. The `manual:` prefix keeps it distinguishable
-            // from a client-submitted proof key (a sha256 hex digest).
-            transaction_id: transactionRef ?? `manual:${crypto.randomUUID()}`,
+            transaction_id: transactionRef,
           },
           select: { id: true },
         });
@@ -310,6 +366,44 @@ export async function confirmSubscriptionPayment(
           verified_by: input.adminId,
           verified_at: now,
           updated_at: now,
+        },
+      });
+
+      // Task 04d: the money decision is audited in the SAME transaction, so a
+      // confirmation can never be verified without its audit row (or vice versa).
+      // `audit_logs.staff_id` is a foreign key to `staff`, so it is only set when
+      // the actor really is a staff row; any other actor identity is recorded in
+      // the details instead of being invented as a staff id.
+      const actorIsStaff = UUID_PATTERN.test(input.adminId);
+      await tx.audit_logs.create({
+        data: {
+          restaurant_id: restaurant.id,
+          staff_id: actorIsStaff ? input.adminId : null,
+          action_type: 'SUBSCRIPTION_PAYMENT_CONFIRMED',
+          entity_type: 'subscription_payment',
+          entity_id: paymentId,
+          from_state: restaurant.subscription_status,
+          to_state: statusResult.toStatus,
+          performed_by_role: 'SUPER_ADMIN',
+          details: {
+            amount: amount.toString(),
+            payment_method: paymentMethod,
+            period_days: periodDays,
+            previous_period_end: restaurant.subscription_expires_at
+              ? restaurant.subscription_expires_at.toISOString()
+              : null,
+            new_period_end: periodEnd.toISOString(),
+            period_start: periodStart.toISOString(),
+            extended_existing_period: extended,
+            transaction_reference: existing?.transaction_id ?? transactionRef,
+            confirmed_existing_payment: confirmedExisting,
+            payment_date: paidOn.toISOString(),
+            note,
+            proof_reference: proofReference,
+            subscription_event_id: statusResult.eventId,
+            actor_id: input.adminId,
+          },
+          created_at: now,
         },
       });
 
@@ -341,6 +435,11 @@ export async function confirmSubscriptionPayment(
     // Anything else — including a failed activation — propagates, and because the
     // work was transactional, nothing was written.
     throw error;
+  } finally {
+    // Task 04-3: this path calls the in-transaction writer, so it invalidates the
+    // edge cache itself — after the transaction settled, never before, so a
+    // rollback cannot leave the cache cleared for a status that did not change.
+    invalidateTenantAccessCache(input.restaurantId);
   }
 }
 

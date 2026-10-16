@@ -483,9 +483,11 @@ export class OrderWorkflowService {
    *    staff lookup + bcrypt against hashed_pin; the plaintext `pin` column is
    *    never read), reusing the RefundService override pattern
    *  - the target order item must belong to the approver's restaurant
-   *  - the approver may not be the person who last moved the item
-   *    (self-approval). Comparison against the ORDER CREATOR is explicitly
-   *    deferred: no creator identity is recorded on `orders` today.
+   *  - Task 04d: the approver must DIFFER from the requesting actor, and the
+   *    actor is always resolved from the cashier session (`opened_by`). There is
+   *    no null-permissive path: an unresolvable actor is a refusal, never a pass.
+   *    The item's last updater (`status_updated_by`) is checked as an ADDITIONAL
+   *    rule, not as the source of the requester's identity.
    *  - a wrong PIN counts towards the existing staff lockout and is audited
    */
   async approveSkipOrVoid(
@@ -497,19 +499,68 @@ export class OrderWorkflowService {
     restaurantId: string,
     managerPin?: string
   ): Promise<ApprovalResult> {
-    // 1. Authenticate the actor with their own PIN before anything is read.
-    await this.verifyApprovalPin(managerId, restaurantId, managerPin);
+    // 1. Resolve the requesting actor from the cashier session FIRST, so every
+    //    later refusal (including a wrong PIN) has a real requester to record.
+    //    `approval_logs.requested_by_user_id` is NOT NULL with a foreign key to
+    //    `staff`, so an unknown actor can never be defaulted away.
+    const requester = await this.verifyApprovalSession(
+      managerSessionId,
+      restaurantId,
+      managerId,
+      orderItemId
+    );
 
-    // 1b. The approver's session reference must resolve to a real cashier session
-    //     of THIS restaurant. `approval_logs.approved_by_session_id` is a foreign
-    //     key to `cashier_sessions.id`, so an unverified client header would either
-    //     crash the insert (FK violation) or attribute the approval to another
-    //     tenant's session. It stays non-authoritative: it never grants anything.
-    await this.verifyApprovalSession(managerSessionId, restaurantId, managerId, orderItemId);
+    const actorId = requester.actorId;
+    if (!actorId) {
+      const denial = this.denial(
+        403,
+        'REQUESTER_UNKNOWN',
+        'The requesting session has no identified operator',
+        'unknown_requester',
+        { approver_id: managerId }
+      );
+      await this.auditApprovalDenial(
+        restaurantId,
+        managerId,
+        orderItemId,
+        denial.audit.reason,
+        denial.audit.details,
+        { actorId: null, sessionId: managerSessionId }
+      );
+      throw denial;
+    }
+
+    // 2. Self-approval: the actor who owns the requesting session may not be the
+    //    approver. This is the primary guard and it is unconditional.
+    if (actorId === managerId) {
+      const denial = this.denial(
+        403,
+        'SELF_APPROVAL_FORBIDDEN',
+        'You cannot approve a skip on your own request',
+        'self_approval',
+        { actor_id: actorId }
+      );
+      await this.auditApprovalDenial(
+        restaurantId,
+        managerId,
+        orderItemId,
+        denial.audit.reason,
+        denial.audit.details,
+        { actorId, sessionId: managerSessionId }
+      );
+      throw denial;
+    }
+
+    // 3. Authenticate the actor with their own PIN before anything is mutated.
+    await this.verifyApprovalPin(managerId, restaurantId, managerPin, {
+      actorId,
+      sessionId: managerSessionId,
+      orderItemId,
+    });
 
     try {
       return await prisma.$transaction(async (tx) => {
-      // 2. Fetch item, then tenant-scope it explicitly so a cross-tenant id is
+      // 4. Fetch item, then tenant-scope it explicitly so a cross-tenant id is
       //    rejected instead of silently mutating another restaurant's order.
       const item = await tx.order_items.findUnique({
         where: { id: orderItemId },
@@ -524,43 +575,54 @@ export class OrderWorkflowService {
         };
       }
 
+      const money = {
+        order_id: item.order_id,
+        item_id: item.id,
+        quantity: item.quantity,
+        unit_price: item.total_price.toString(),
+        total_price: item.total_price.toString(),
+      };
+
       if (item.orders.restaurant_id !== restaurantId) {
         throw this.denial(
           403,
           'CROSS_TENANT_APPROVAL',
           'Order item belongs to a different restaurant',
           'cross_tenant_target',
-          {}
+          // Identifiers only: this refusal is written into the APPROVER's audit
+          // space, and no foreign tenant's prices are copied into it.
+          { order_id: item.order_id }
         );
       }
 
       const currentStatus = item.item_status as ItemStatus;
 
-      // 3. Self-approval: the person who last moved the item cannot approve it.
+      // 5. Additional self-approval rule: the person who last moved the item is
+      //    also refused, independently of the session actor.
       if (item.status_updated_by && item.status_updated_by === managerId) {
         throw this.denial(
           403,
           'SELF_APPROVAL_FORBIDDEN',
           'You cannot approve a skip on an item you last updated yourself',
-          'self_approval',
-          { from_state: currentStatus }
+          'self_approval_last_updater',
+          { ...money, from_state: currentStatus }
         );
       }
 
-      // 4. Only skippable states may be approved.
+      // 6. Only skippable states may be approved.
       if (approvalAction === 'APPROVE_SKIP' && !SKIPPABLE_FROM.includes(currentStatus)) {
         throw this.denial(
           400,
           'INVALID_APPROVAL_ITEM',
           `Cannot skip an item in state ${currentStatus}`,
           'invalid_source_state',
-          { from_state: currentStatus }
+          { ...money, from_state: currentStatus }
         );
       }
 
       const now = new Date();
 
-      // 5. Handle approval
+      // 7. Handle approval
       if (approvalAction === 'APPROVE_SKIP') {
         // Update item to SKIPPED
         await tx.order_items.update({
@@ -594,21 +656,24 @@ export class OrderWorkflowService {
         }
       }
 
-      // 4. Create approval log
+      // 8. Create approval log. `order_id` and the real requester are now always
+      //    written; the amount lives in the audit row below because
+      //    `approval_logs` has no money column.
       await tx.approval_logs.create({
         data: {
           restaurant_id: restaurantId,
           action_type: approvalAction,
           target_entity_type: 'order_item',
           target_entity_id: orderItemId,
-          requested_by_user_id: item.status_updated_by || managerId,
+          order_id: item.order_id,
+          requested_by_user_id: actorId,
           approved_by_user_id: managerId,
           approved_by_session_id: managerSessionId,
           reason: reason
         }
       });
 
-      // 5. Create audit log
+      // 9. Create audit log
       await tx.audit_logs.create({
         data: {
           restaurant_id: restaurantId,
@@ -620,7 +685,13 @@ export class OrderWorkflowService {
           to_state: approvalAction === 'APPROVE_SKIP' ? 'SKIPPED' : currentStatus,
           session_id: managerSessionId,
           performed_by_role: 'MANAGER',
-          details: { reason },
+          details: {
+            outcome: approvalAction === 'APPROVE_SKIP' ? 'APPROVED' : 'DENIED',
+            reason,
+            requested_by_user_id: actorId,
+            approved_by_user_id: managerId,
+            ...money,
+          },
           created_at: now
         }
       });
@@ -642,7 +713,8 @@ export class OrderWorkflowService {
           managerId,
           orderItemId,
           error.audit.reason,
-          error.audit.details || {}
+          error.audit.details || {},
+          { actorId, sessionId: managerSessionId, orderId: error.audit.details?.order_id ?? null }
         );
       }
       throw error;
@@ -668,7 +740,11 @@ export class OrderWorkflowService {
     staffId: string,
     orderItemId: string,
     reason: string,
-    details: Record<string, unknown>
+    details: Record<string, unknown>,
+    context: { actorId: string | null; sessionId: string; orderId?: string | null } = {
+      actorId: null,
+      sessionId: '',
+    }
   ): Promise<void> {
     try {
       await prisma.audit_logs.create({
@@ -678,7 +754,18 @@ export class OrderWorkflowService {
           action_type: 'SKIP_APPROVAL_DENIED',
           entity_type: 'order_item',
           entity_id: orderItemId,
-          details: { reason, ...details },
+          from_state: typeof details.from_state === 'string' ? details.from_state : null,
+          to_state: null,
+          session_id: context.sessionId || null,
+          performed_by_role: 'MANAGER',
+          details: {
+            outcome: 'DENIED',
+            reason,
+            requested_by_user_id: context.actorId,
+            approved_by_user_id: staffId,
+            order_id: context.orderId ?? null,
+            ...details,
+          },
           created_at: new Date(),
         },
       });
@@ -688,22 +775,35 @@ export class OrderWorkflowService {
   }
 
   /**
-   * Task 04b: resolve the approver's session reference against real data.
+   * Task 04b/04d: resolve the requesting session against real data and return the
+   * actor behind it.
    *
    * `approval_logs.approved_by_session_id` is a foreign key to
    * `cashier_sessions.id`, so a client-supplied `x-session-id` is untrusted input
    * that must be proven to be a session of THIS restaurant before it is persisted.
    * This is attribution integrity, not authentication: the JWT and the approver's
    * own PIN remain the only authorization factors.
+   *
+   * The session's `opened_by` is the staff member actually operating that till,
+   * and it is the REQUESTER identity used for the self-approval rule. Returning it
+   * here — instead of defaulting to the approver later — is what makes
+   * self-approval impossible to bypass with a null field.
    */
   private async verifyApprovalSession(
     sessionId: string,
     restaurantId: string,
     approverId: string,
     orderItemId: string
-  ): Promise<void> {
+  ): Promise<{ sessionId: string; actorId: string | null }> {
     const invalid = async () => {
-      await this.auditApprovalDenial(restaurantId, approverId, orderItemId, 'unknown_session_reference', {});
+      await this.auditApprovalDenial(
+        restaurantId,
+        approverId,
+        orderItemId,
+        'unknown_session_reference',
+        {},
+        { actorId: null, sessionId: typeof sessionId === 'string' ? sessionId : '' }
+      );
       return {
         statusCode: 400,
         code: 'INVALID_SESSION_REFERENCE',
@@ -717,12 +817,14 @@ export class OrderWorkflowService {
 
     const session = await prisma.cashier_sessions.findFirst({
       where: { id: sessionId, restaurant_id: restaurantId },
-      select: { id: true },
+      select: { id: true, opened_by: true },
     });
 
     if (!session) {
       throw await invalid();
     }
+
+    return { sessionId: session.id, actorId: session.opened_by || null };
   }
 
   /**
@@ -737,7 +839,12 @@ export class OrderWorkflowService {
   private async verifyApprovalPin(
     managerId: string,
     restaurantId: string,
-    managerPin?: string
+    managerPin?: string,
+    context: { actorId: string | null; sessionId: string; orderItemId: string } = {
+      actorId: null,
+      sessionId: '',
+      orderItemId: '',
+    }
   ): Promise<void> {
     const invalid = (statusCode: number, code: string, message: string, details?: Record<string, unknown>) => ({
       statusCode,
@@ -747,7 +854,7 @@ export class OrderWorkflowService {
     });
 
     if (typeof managerPin !== 'string' || !/^\d{6}$/.test(managerPin)) {
-      await this.auditPinFailure(managerId, restaurantId, 'invalid_pin_format');
+      await this.auditPinFailure(managerId, restaurantId, 'invalid_pin_format', {}, context);
       throw invalid(401, 'APPROVAL_PIN_REQUIRED', 'A valid manager PIN is required for this approval');
     }
 
@@ -765,12 +872,12 @@ export class OrderWorkflowService {
     const now = new Date();
 
     if (!manager || !manager.hashed_pin || (manager.status || '').toLowerCase() !== 'active') {
-      await this.auditPinFailure(managerId, restaurantId, 'approver_not_eligible');
+      await this.auditPinFailure(managerId, restaurantId, 'approver_not_eligible', {}, context);
       throw invalid(401, 'INVALID_APPROVER', 'Approver is not an active staff member of this restaurant');
     }
 
     if (manager.locked_until && manager.locked_until > now) {
-      await this.auditPinFailure(managerId, restaurantId, 'approver_locked');
+      await this.auditPinFailure(managerId, restaurantId, 'approver_locked', {}, context);
       throw invalid(423, 'APPROVER_LOCKED', 'Too many failed approval attempts. Try again later.');
     }
 
@@ -788,7 +895,7 @@ export class OrderWorkflowService {
       await this.auditPinFailure(managerId, restaurantId, 'invalid_pin', {
         failed_count: failedCount,
         locked_until: updateData.locked_until ? updateData.locked_until.toISOString() : null,
-      });
+      }, context);
 
       throw invalid(401, 'INVALID_APPROVAL_PIN', 'Invalid manager PIN');
     }
@@ -805,7 +912,12 @@ export class OrderWorkflowService {
     staffId: string,
     restaurantId: string,
     reason: string,
-    details: Record<string, unknown> = {}
+    details: Record<string, unknown> = {},
+    context: { actorId: string | null; sessionId: string; orderItemId: string } = {
+      actorId: null,
+      sessionId: '',
+      orderItemId: '',
+    }
   ): Promise<void> {
     try {
       await prisma.audit_logs.create({
@@ -815,7 +927,17 @@ export class OrderWorkflowService {
           action_type: 'APPROVAL_PIN_FAILED',
           entity_type: 'STAFF',
           entity_id: staffId,
-          details: { reason, context: 'skip_approval', ...details },
+          session_id: context.sessionId || null,
+          performed_by_role: 'MANAGER',
+          details: {
+            outcome: 'DENIED',
+            reason,
+            context: 'skip_approval',
+            requested_by_user_id: context.actorId,
+            approved_by_user_id: staffId,
+            order_item_id: context.orderItemId || null,
+            ...details,
+          },
           created_at: new Date(),
         },
       });

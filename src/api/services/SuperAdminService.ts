@@ -303,7 +303,10 @@ export class SuperAdminService {
             amount: payment.amount.toString(),
             paymentMethod: payment.payment_method || 'OTHER',
             periodDays: periodDaysFromBillingPeriod(payment.billing_period),
-            transactionRef: null, // the row already exists; do not re-key it
+            // Task 04d: this path confirms a row that ALREADY exists, so it identifies
+            // it by id instead of inventing a reference. A second call on the same row
+            // is the duplicate and is refused.
+            paymentId: payment.id,
             adminId: verifier || 'SYSTEM_ADMIN',
         });
 

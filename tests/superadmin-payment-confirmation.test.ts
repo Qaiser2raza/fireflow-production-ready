@@ -199,7 +199,7 @@ async function main() {
     const currentEnd = (await prisma.restaurants.findUnique({ where: { id: authTenant.id } }))!.subscription_expires_at!;
     r = await http.confirm(
       authTenant.id,
-      { amount: 2500, paymentMethod: 'JAZZCASH', periodDays: 90 },
+      { amount: 2500, paymentMethod: 'JAZZCASH', periodDays: 90, transactionRef: `EXT-A-${unique()}` },
       adminToken
     );
     assert('an ACTIVE tenant is extended by a second payment', r.status === 200 && r.body.extendedExistingPeriod === true, `${r.status} ${JSON.stringify(r.body)}`);
@@ -216,7 +216,7 @@ async function main() {
 
     // ---------------- 4. expired / suspended / trial tenants ----------------
     const lapsed = await makeRestaurant(SUSPENDED, pastDate(40));
-    r = await http.confirm(lapsed.id, { amount: 1000, paymentMethod: 'CASH', periodDays: 180 }, adminToken);
+    r = await http.confirm(lapsed.id, { amount: 1000, paymentMethod: 'CASH', periodDays: 180, transactionRef: `LAPSED-${unique()}` }, adminToken);
     const lapsedAfter = await prisma.restaurants.findUnique({ where: { id: lapsed.id } });
     assert('a SUSPENDED tenant with a past expiry starts from today',
       r.status === 200 && r.body.extendedExistingPeriod === false
@@ -226,7 +226,7 @@ async function main() {
       lapsedAfter?.subscription_status === ACTIVE && (await getTenantAccess(prisma, lapsed.id)).mode === 'FULL');
 
     const grace = await makeRestaurant(GRACE, pastDate(2));
-    r = await http.confirm(grace.id, { amount: 500, paymentMethod: 'EASYPAISA', periodDays: 365 }, adminToken);
+    r = await http.confirm(grace.id, { amount: 500, paymentMethod: 'EASYPAISA', periodDays: 365, transactionRef: `GRACE-${unique()}` }, adminToken);
     const graceAfter = await prisma.restaurants.findUnique({ where: { id: grace.id } });
     assert('a GRACE tenant past its expiry starts from today, not from the grace date',
       r.status === 200 && r.body.extendedExistingPeriod === false
@@ -235,7 +235,7 @@ async function main() {
 
     // a live TRIAL keeps its remaining time rather than restarting
     const liveTrial = await makeRestaurant(TRIAL, futureDate(5));
-    r = await http.confirm(liveTrial.id, { amount: 500, paymentMethod: 'OTHER', periodDays: 30 }, adminToken);
+    r = await http.confirm(liveTrial.id, { amount: 500, paymentMethod: 'OTHER', periodDays: 30, transactionRef: `LIVETRIAL-${unique()}` }, adminToken);
     const liveTrialEnd = (await prisma.restaurants.findUnique({ where: { id: liveTrial.id } }))!.subscription_expires_at!;
     assert('a TRIAL whose period is still running is extended, not restarted',
       r.body.extendedExistingPeriod === true && liveTrialEnd.getTime() > Date.now() + 34 * DAY_MS,
@@ -257,6 +257,101 @@ async function main() {
     assert('the duplicate created no second event',
       (await prisma.subscription_events.count({ where: { restaurant_id: dupTenant.id } })) === 1);
 
+    // ---------------- 5b. Task 04d: the reference is REQUIRED ----------------
+    // Without one, the old code minted `manual:<uuid>` per call, so a double-click
+    // confirmed two "different" payments and extended the subscription twice.
+    const reflessTenant = await makeRestaurant(TRIAL);
+    const beforeRefless = await prisma.restaurants.findUnique({ where: { id: reflessTenant.id } });
+    for (const badRef of [undefined, null, '', '   ']) {
+      const bad = await http.confirm(reflessTenant.id, { amount: 750, paymentMethod: 'CASH', periodDays: 30, transactionRef: badRef }, adminToken);
+      assert(`a confirmation with reference ${JSON.stringify(badRef)} is refused with 400`,
+        bad.status === 400 && bad.body.code === 'INVALID_INPUT', `${bad.status} ${bad.body?.code}`);
+    }
+    const afterRefless = await prisma.restaurants.findUnique({ where: { id: reflessTenant.id } });
+    assert('a reference-less confirmation wrote no payment row',
+      (await prisma.subscription_payments.count({ where: { restaurant_id: reflessTenant.id } })) === 0);
+    assert('a reference-less confirmation did not activate the tenant',
+      afterRefless?.subscription_status === beforeRefless?.subscription_status
+      && String(afterRefless?.subscription_expires_at) === String(beforeRefless?.subscription_expires_at),
+      `${afterRefless?.subscription_status} ${afterRefless?.subscription_expires_at}`);
+    assert('a reference-less confirmation wrote no status event',
+      (await prisma.subscription_events.count({ where: { restaurant_id: reflessTenant.id } })) === 0);
+
+    // A trimmed reference is accepted and stored trimmed, so "  TX-1  " and
+    // "TX-1" are the same payment rather than two.
+    const trimTenant = await makeRestaurant(TRIAL);
+    const trimmed = await http.confirm(trimTenant.id, { amount: 750, paymentMethod: 'BANK_TRANSFER', periodDays: 30, transactionRef: '  TRIM-REF-1  ' }, adminToken);
+    const trimmedRow = await prisma.subscription_payments.findFirst({ where: { restaurant_id: trimTenant.id } });
+    assert('a padded reference is accepted and stored trimmed',
+      trimmed.status === 200 && trimmedRow?.transaction_id === 'TRIM-REF-1', `${trimmed.status} ${trimmedRow?.transaction_id}`);
+    const trimmedAgain = await http.confirm(trimTenant.id, { amount: 750, paymentMethod: 'BANK_TRANSFER', periodDays: 30, transactionRef: 'TRIM-REF-1' }, adminToken);
+    assert('the same trimmed reference is a duplicate, not a second payment',
+      trimmedAgain.status === 409 && trimmedAgain.body.code === 'DUPLICATE_PAYMENT', `${trimmedAgain.status} ${trimmedAgain.body?.code}`);
+    assert('the padded-reference duplicate created no second row',
+      (await prisma.subscription_payments.count({ where: { restaurant_id: trimTenant.id } })) === 1);
+
+    // Exactly one key: a reference AND a payment id together is ambiguous, and the
+    // manual route refuses `paymentId` outright so it cannot be used to confirm a
+    // pending row without a reference.
+    const bothTenant = await makeRestaurant(TRIAL);
+    const both = await http.confirm(bothTenant.id, { amount: 750, paymentMethod: 'CASH', periodDays: 30, transactionRef: 'BOTH-1', paymentId: crypto.randomUUID() }, adminToken);
+    assert('supplying a payment id to the manual route is refused with 400',
+      both.status === 400 && both.body.code === 'INVALID_INPUT', `${both.status} ${both.body?.code}`);
+    assert('the refused payment-id request wrote nothing',
+      (await prisma.subscription_payments.count({ where: { restaurant_id: bothTenant.id } })) === 0);
+
+    // ---------------- 5c. Task 04d: the money decision is audited ----------------
+    const auditTenant = await makeRestaurant(TRIAL);
+    const auditRef = `AUD-${unique()}`;
+    const auditRes = await http.confirm(auditTenant.id, { amount: 1234.56, paymentMethod: 'EASYPAISA', periodDays: 90, transactionRef: auditRef, note: 'audit check' }, adminToken);
+    assert('the audited confirmation succeeds', auditRes.status === 200, `${auditRes.status} ${JSON.stringify(auditRes.body)}`);
+    const auditRow = await prisma.audit_logs.findFirst({
+      where: { restaurant_id: auditTenant.id, action_type: 'SUBSCRIPTION_PAYMENT_CONFIRMED' },
+    });
+    const auditDetails = auditRow?.details as any;
+    const auditRestaurant = await prisma.restaurants.findUnique({ where: { id: auditTenant.id } });
+    assert('the confirmation wrote exactly one audit row',
+      (await prisma.audit_logs.count({ where: { restaurant_id: auditTenant.id, action_type: 'SUBSCRIPTION_PAYMENT_CONFIRMED' } })) === 1);
+    assert('the audit row names the payment and the actor',
+      auditRow?.entity_type === 'subscription_payment'
+      && auditRow?.entity_id === auditRes.body.paymentId
+      && auditRow?.staff_id === superAdmin.id
+      && auditRow?.performed_by_role === 'SUPER_ADMIN',
+      JSON.stringify(auditRow));
+    assert('the audit row records the previous and new status',
+      auditRow?.from_state === TRIAL && auditRow?.to_state === ACTIVE, `${auditRow?.from_state} -> ${auditRow?.to_state}`);
+    assert('the audit row records the amount, period and reference',
+      auditDetails?.amount === '1234.56'
+      && auditDetails?.period_days === 90
+      && auditDetails?.payment_method === 'EASYPAISA'
+      && auditDetails?.transaction_reference === auditRef
+      && auditDetails?.note === 'audit check',
+      JSON.stringify(auditDetails));
+    assert('the audit row records the previous and new period end',
+      auditDetails?.previous_period_end === null
+      && auditDetails?.new_period_end === auditRes.body.periodEnd
+      && auditRestaurant?.subscription_expires_at?.toISOString() === auditRes.body.periodEnd,
+      `${auditDetails?.previous_period_end} -> ${auditDetails?.new_period_end}`);
+    assert('the audit row links the subscription event it caused',
+      auditDetails?.subscription_event_id === auditRes.body.eventId, JSON.stringify(auditDetails?.subscription_event_id));
+
+    // The audit row is inside the same transaction: a confirmation that fails to
+    // activate leaves neither a payment nor an audit row.
+    const failTenant = await makeRestaurant(TRIAL);
+    await confirmSubscriptionPayment(prisma, {
+      restaurantId: failTenant.id,
+      amount: 500,
+      paymentMethod: 'CASH',
+      periodDays: 30,
+      transactionRef: `ROLLBACK-${unique()}`,
+      adminId: superAdmin.id,
+    }).catch(() => {});
+    const rollbackProbe = await http.confirm(failTenant.id, { amount: 500, paymentMethod: 'CASH', periodDays: 30, paymentDate: '2099-01-01', transactionRef: `ROLLBACK-2-${unique()}` }, adminToken);
+    assert('a refused confirmation writes no audit row',
+      rollbackProbe.status === 400
+      && (await prisma.audit_logs.count({ where: { restaurant_id: failTenant.id, action_type: 'SUBSCRIPTION_PAYMENT_CONFIRMED' } })) === 1,
+      `${rollbackProbe.status} audit rows=${await prisma.audit_logs.count({ where: { restaurant_id: failTenant.id, action_type: 'SUBSCRIPTION_PAYMENT_CONFIRMED' } })}`);
+
     // ---------------- 6. input validation ----------------
     const valTenant = await makeRestaurant(TRIAL);
     for (const periodDays of [7, 45, 0, -30, '30 days']) {
@@ -269,7 +364,7 @@ async function main() {
     }
     // A known method is accepted case-insensitively and stored canonically, so a
     // form that sends "cash" cannot create a second spelling of the same method.
-    const normalized = await http.confirm(valTenant.id, { amount: 100, paymentMethod: 'cash', periodDays: 30 }, adminToken);
+    const normalized = await http.confirm(valTenant.id, { amount: 100, paymentMethod: 'cash', periodDays: 30, transactionRef: `CASE-${unique()}` }, adminToken);
     const normalizedRow = await prisma.subscription_payments.findFirst({ where: { restaurant_id: valTenant.id } });
     assert('a known method is accepted in any case and stored uppercase',
       normalized.status === 200 && normalizedRow?.payment_method === 'CASH', `${normalized.status} ${normalizedRow?.payment_method}`);
@@ -281,7 +376,7 @@ async function main() {
       assert(`amount ${JSON.stringify(amount)} is refused with 400`, bad.status === 400 && bad.body.code === 'INVALID_INPUT', `${bad.status} ${bad.body?.code}`);
     }    const futurePaid = await http.confirm(valTenant.id, { amount: 100, paymentMethod: 'CASH', periodDays: 30, paymentDate: '2099-01-01' }, adminToken);
     assert('a future paymentDate is refused with 400', futurePaid.status === 400, `${futurePaid.status} ${futurePaid.body?.code}`);
-    const missing = await http.confirm(crypto.randomUUID(), { amount: 100, paymentMethod: 'CASH', periodDays: 30 }, adminToken);
+    const missing = await http.confirm(crypto.randomUUID(), { amount: 100, paymentMethod: 'CASH', periodDays: 30, transactionRef: `NOREST-${unique()}` }, adminToken);
     assert('an unknown restaurant is refused with 404', missing.status === 404 && missing.body.code === 'RESTAURANT_NOT_FOUND', `${missing.status} ${missing.body?.code}`);
     assert('no rejected validation wrote a payment row',
       (await prisma.subscription_payments.count({ where: { restaurant_id: valTenant.id } })) === 0);
@@ -298,6 +393,7 @@ async function main() {
           amount: 100,
           paymentMethod: method,
           periodDays,
+          transactionRef: `PERIOD-${periodDays}-${method}-${unique()}`,
           adminId: superAdmin.id,
         });
         if (ok.periodDays !== periodDays || ok.toStatus !== ACTIVE) {
@@ -316,6 +412,7 @@ async function main() {
       paymentMethod: 'BANK_TRANSFER',
       periodDays: 30,
       paymentDate: paidOn,
+      transactionRef: `DATED-${unique()}`,
       adminId: superAdmin.id,
     });
     const datedRow = await prisma.subscription_payments.findFirst({ where: { restaurant_id: datedTenant.id } });
@@ -369,6 +466,7 @@ async function main() {
       amount: 100,
       paymentMethod: 'CASH',
       periodDays: 30,
+      transactionRef: `LOCAL-${unique()}`,
       adminId: superAdmin.id,
     });
     const localRow = await prisma.subscription_payments.findFirst({ where: { restaurant_id: localTenant.id } });
@@ -383,6 +481,7 @@ async function main() {
         amount: 100,
         paymentMethod: 'CASH',
         periodDays: 30,
+        transactionRef: `SVC-NOREST-${unique()}`,
         adminId: superAdmin.id,
       });
     } catch (err: any) {

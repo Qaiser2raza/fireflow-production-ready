@@ -192,8 +192,13 @@ async function main() {
         const cashier = await makeStaff(tenantA.id, 'Skip Cashier', 'CASHIER', PIN.cashier);
         const waiter = await makeStaff(tenantA.id, 'Skip Waiter', 'WAITER', PIN.waiter);
 
-        const sessionA = await makeCashierSession(tenantA.id, manager.id);
+        // The requesting session belongs to the CASHIER, not to the approvers: an
+        // approval is "a manager authorised someone else's till", never a manager
+        // approving their own request. The manager's own till session exists too
+        // and is used by the self-approval cases below.
+        const sessionA = await makeCashierSession(tenantA.id, cashier.id);
         defaultSessionId = sessionA.id;
+        const managerOwnSession = await makeCashierSession(tenantA.id, manager.id);
         const foreignSession = await makeCashierSession(tenantB.id, (await makeStaff(tenantB.id, 'Other Tenant Staff', 'MANAGER', PIN.manager)).id);
 
         const http = await startServer();
@@ -226,13 +231,26 @@ async function main() {
 
             const approval = await prisma.approval_logs.findFirst({ where: { target_entity_id: target.item.id } });
             assert(`${approver.role} approval log records approver + requester`,
-                approval?.approved_by_user_id === approver.staff.id && approval?.requested_by_user_id === waiter.id && approval?.action_type === 'APPROVE_SKIP',
+                approval?.approved_by_user_id === approver.staff.id
+                && approval?.requested_by_user_id === cashier.id
+                && approval?.action_type === 'APPROVE_SKIP'
+                && approval?.order_id === target.order.id,
                 JSON.stringify(approval));
             const audit = await prisma.audit_logs.findFirst({
                 where: { entity_id: target.item.id, action_type: 'MANAGER_APPROVE_SKIP' },
             });
+            const auditDetails = audit?.details as any;
             assert(`${approver.role} audit log records the state change`,
                 audit?.from_state === 'SERVED' && audit?.to_state === 'SKIPPED', JSON.stringify(audit));
+            assert(`${approver.role} audit log records the amount, order, requester and approver`,
+                auditDetails?.outcome === 'APPROVED'
+                && auditDetails?.order_id === target.order.id
+                && auditDetails?.quantity === 1
+                && auditDetails?.total_price === '500'
+                && auditDetails?.requested_by_user_id === cashier.id
+                && auditDetails?.approved_by_user_id === approver.staff.id
+                && audit?.session_id === sessionA.id,
+                JSON.stringify(auditDetails));
         }
 
         // ---------------- 3. wrong / blank PIN ----------------
@@ -267,6 +285,37 @@ async function main() {
         await prisma.staff.update({ where: { id: manager.id }, data: { failed_login_count: 0, locked_until: null } });
 
         // ---------------- 4. no self-approval ----------------
+        // 4a. The actor is the session's operator. A manager approving from their
+        //     OWN till is refused even when the item has no last updater at all,
+        //     which is the case the old null-permissive rule let through.
+        const ownRequestTarget = await makeOrderWithItem(tenantA.id, menuA.id, 'SERVED', null);
+        r = await http.approve(
+            { orderItemId: ownRequestTarget.item.id, approvalAction: 'APPROVE_SKIP', managerPin: PIN.manager, reason: 'mine' },
+            identity(manager.id, 'MANAGER'),
+            managerOwnSession.id
+        );
+        assert('a manager cannot approve a request raised on their own session even with no last updater',
+            r.status === 403 && r.body.code === 'SELF_APPROVAL_FORBIDDEN', `${r.status} ${r.body?.code}`);
+        assert('that self-approval attempt did not mutate the item',
+            (await prisma.order_items.findUnique({ where: { id: ownRequestTarget.item.id } }))?.item_status === 'SERVED');
+        assert('no approval log was written for the own-session request',
+            (await prisma.approval_logs.count({ where: { target_entity_id: ownRequestTarget.item.id } })) === 0);
+        const ownRequestDenials = await prisma.audit_logs.findMany({
+            where: { entity_id: ownRequestTarget.item.id, action_type: 'SKIP_APPROVAL_DENIED' },
+        });
+        const ownDenial = ownRequestDenials[0];
+        const ownDenialDetails = ownDenial?.details as any;
+        assert('the own-session denial is audited with the requester, approver and session',
+            ownRequestDenials.length === 1
+            && ownDenialDetails?.reason === 'self_approval'
+            && ownDenialDetails?.outcome === 'DENIED'
+            && ownDenialDetails?.requested_by_user_id === manager.id
+            && ownDenialDetails?.approved_by_user_id === manager.id
+            && ownDenial?.session_id === managerOwnSession.id,
+            JSON.stringify(ownRequestDenials));
+
+        // 4b. Additional rule: the person who last moved the item is also refused,
+        //     even though a DIFFERENT actor raised the request.
         const selfTarget = await makeOrderWithItem(tenantA.id, menuA.id, 'SERVED', manager.id);
         r = await http.approve(
             { orderItemId: selfTarget.item.id, approvalAction: 'APPROVE_SKIP', managerPin: PIN.manager, reason: 'mine' },
@@ -279,7 +328,13 @@ async function main() {
             where: { entity_id: selfTarget.item.id, action_type: 'SKIP_APPROVAL_DENIED' },
         });
         assert('denied self-approval is audited',
-            selfDenials.length === 1 && (selfDenials[0].details as any)?.reason === 'self_approval', JSON.stringify(selfDenials));
+            selfDenials.length === 1 && (selfDenials[0].details as any)?.reason === 'self_approval_last_updater', JSON.stringify(selfDenials));
+        const lastUpdaterDenial = selfDenials[0];
+        assert('the last-updater denial records the real requester, not the approver',
+            (lastUpdaterDenial?.details as any)?.requested_by_user_id === cashier.id
+            && (lastUpdaterDenial?.details as any)?.order_id === selfTarget.order.id
+            && lastUpdaterDenial?.session_id === sessionA.id,
+            JSON.stringify(lastUpdaterDenial));
 
         // ---------------- 5. cross-tenant target ----------------
         const foreignTarget = await makeOrderWithItem(tenantB.id, menuB.id, 'SERVED', null);

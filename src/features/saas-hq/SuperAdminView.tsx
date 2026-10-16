@@ -230,6 +230,14 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({ onEnterRestauran
       return;
     }
 
+    // Task 04d: the bank/transaction reference is REQUIRED. It is what makes a
+    // repeated confirmation of the same payment a duplicate instead of a second
+    // extension of the subscription.
+    if (!confirmRef.trim()) {
+      alert('Enter the bank or transaction reference for this payment.');
+      return;
+    }
+
     try {
       setConfirmBusy(true);
       const response = await fetchWithAuth(
@@ -241,7 +249,7 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({ onEnterRestauran
             amount,
             paymentMethod: confirmMethod,
             periodDays: confirmPeriod,
-            transactionRef: confirmRef.trim() || undefined,
+            transactionRef: confirmRef.trim(),
             note: confirmNote.trim() || undefined,
             proofReference: confirmProof.trim() || undefined,
           })
@@ -496,7 +504,7 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({ onEnterRestauran
                   </label>
 
                   <label className="block">
-                    <span className="text-xs font-black uppercase tracking-widest text-slate-500">Reference (optional)</span>
+                    <span className="text-xs font-black uppercase tracking-widest text-slate-500">Bank / transaction reference (required)</span>
                     <input
                       type="text"
                       value={confirmRef}

@@ -168,6 +168,16 @@ router.post('/tenants/:restaurantId/confirm-payment', async (req, res) => {
         if (!req.staffId) {
             return res.status(401).json({ error: 'Authentication required', code: 'UNAUTHENTICATED' });
         }
+        // `paymentId` identifies an EXISTING proof row and exists only for the legacy
+        // verify endpoint. Accepting it here would let an admin confirm any pending
+        // row without a reference, which is the hole Task 04d closed, so it is
+        // refused explicitly rather than silently ignored.
+        if (req.body?.paymentId) {
+            return res.status(400).json({
+                error: 'paymentId is not accepted here; supply the bank or transaction reference',
+                code: 'INVALID_INPUT',
+            });
+        }
         const result = await confirmSubscriptionPayment(prisma, {
             restaurantId: req.params.restaurantId,
             amount: req.body?.amount,
