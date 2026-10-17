@@ -1,16 +1,15 @@
 /**
- * Task 05 (commit 1) — the concurrent verification-token race.
+ * Task 05 (commit 1) + Task 06B — concurrent verification-token race + hash storage.
  *
  * `createVerificationEmail` used to invalidate and then create as two independent
  * writes, so two concurrent resends could both invalidate, both create, and leave
- * two live tokens for one address — each of which then verified successfully.
+ * two live tokens for one address — each of which then verifies successfully.
  * Invalidate-then-create is now one transaction behind a transaction-scoped
  * advisory lock keyed on the normalized address.
  *
- * This suite asserts the race is actually closed against real concurrent
- * transactions (no mocking, no clock control), plus the properties the fix must
- * not break: the surviving token verifies exactly once, and a caller that already
- * holds a transaction gets its token back and participates in the same lock.
+ * Task 06B: newly issued tokens store only their SHA-256 hash (`token_hash`).
+ * The raw `token` column is NULL for new rows. Verification looks up by hash
+ * first, falling back to plaintext `token` for pre-migration tokens.
  *
  * Run: npm run test:safe -- tests/email-verification-token-race.test.ts
  */
@@ -61,17 +60,15 @@ async function makeFixture(): Promise<Fixture> {
     return { restaurantId: restaurant.id, staffId: staff.id, email };
 }
 
-async function unusedTokens(email: string): Promise<string[]> {
-    const rows = await prisma.email_verification_tokens.findMany({
+async function unusedTokenCount(email: string): Promise<number> {
+    const result = await prisma.email_verification_tokens.aggregate({
         where: { email, used: false },
-        select: { token: true },
+        _count: { id: true },
     });
-    return rows.map((r) => r.token);
+    return result._count.id;
 }
 
 async function cleanup(): Promise<void> {
-    // email_verification_tokens holds no FK to restaurants, so the address is
-    // cleared by restaurant id via the staff row first.
     for (const restaurantId of trash) {
         await prisma.email_deliveries.deleteMany({
             where: { restaurant_id: restaurantId },
@@ -95,11 +92,15 @@ async function runTests(): Promise<void> {
         const first = (await EmailVerificationService.createVerificationEmail(f.email, f.staffId, f.restaurantId)).token;
         const second = (await EmailVerificationService.createVerificationEmail(f.email, f.staffId, f.restaurantId)).token;
 
-        const firstRow = await prisma.email_verification_tokens.findUnique({ where: { token: first } });
-        const secondRow = await prisma.email_verification_tokens.findUnique({ where: { token: second } });
+        const firstRow = await prisma.email_verification_tokens.findUnique({
+            where: { token_hash: EmailVerificationService.hashToken(first) },
+        });
+        const secondRow = await prisma.email_verification_tokens.findUnique({
+            where: { token_hash: EmailVerificationService.hashToken(second) },
+        });
 
         assert('the first token is invalidated by the second mint', firstRow?.used === true, String(firstRow?.used));
-        assert('the second token is the only live one', secondRow?.used === false && (await unusedTokens(f.email)).length === 1);
+        assert('the second token is the only live one', secondRow?.used === false && (await unusedTokenCount(f.email)) === 1);
         assert('the two mints returned different tokens', first !== second);
         await cleanup();
     }
@@ -117,46 +118,55 @@ async function runTests(): Promise<void> {
             )
         );
 
-        const live = await unusedTokens(f.email);
+        const liveCount = await unusedTokenCount(f.email);
         const all = await prisma.email_verification_tokens.findMany({
             where: { email: f.email },
-            select: { token: true, used: true },
+            select: { token_hash: true, used: true },
         });
 
         assert(`all ${CONCURRENCY} concurrent mints returned a distinct token`,
             new Set(issued.map(r => r.token)).size === CONCURRENCY, String(new Set(issued.map(r => r.token)).size));
         assert(`exactly one live token survives ${CONCURRENCY} concurrent resends`,
-            live.length === 1, `live=${live.length}`);
+            liveCount === 1, `liveCount=${liveCount}`);
         assert('every row for the address is accounted for',
             all.length === CONCURRENCY + 1, `rows=${all.length}`);
 
-        const supersededUsed = all.filter((r) => r.token !== live[0]).every((r) => r.used === true);
+        const liveHash = all.find((r) => !r.used)?.token_hash;
+        const supersededUsed = all.filter((r) => r.token_hash !== liveHash).every((r) => r.used === true);
         assert('every other token is invalidated', supersededUsed);
 
-        const preExistingRow = await prisma.email_verification_tokens.findUnique({ where: { token: preExisting } });
+        const preExistingRow = await prisma.email_verification_tokens.findUnique({
+            where: { token_hash: EmailVerificationService.hashToken(preExisting) },
+        });
         assert('the token that existed before the burst is invalidated',
             preExistingRow?.used === true, String(preExistingRow?.used));
 
         console.log('\n--- the surviving token verifies exactly once ---');
-        const survivor = live[0];
-        assert('the survivor is one of the tokens the burst issued',
-            issued.some((r) => r.token === survivor));
+        // The survivor is one of the tokens the burst issued (we know it from
+        // the unused count being exactly 1).
+        const survivorToken = issued.find((r) =>
+            !all.find((a) => a.token_hash === EmailVerificationService.hashToken(r.token))?.used
+        )?.token;
 
-        const verified = await EmailVerificationService.verifyToken(survivor);
-        assert('the surviving token verifies', verified.valid === true, verified.error);
-        assert('verification reports the right address', verified.email === f.email, String(verified.email));
-        assert('verification reports the right staff row', verified.staffId === f.staffId, String(verified.staffId));
-        assert('verification reports the right tenant', verified.restaurantId === f.restaurantId, String(verified.restaurantId));
+        assert('the survivor is one of the tokens the burst issued', !!survivorToken);
 
-        const replay = await EmailVerificationService.verifyToken(survivor);
-        assert('the surviving token cannot be replayed', replay.valid === false, replay.error);
+        if (survivorToken) {
+            const verified = await EmailVerificationService.verifyToken(survivorToken);
+            assert('the surviving token verifies', verified.valid === true, verified.error);
+            assert('verification reports the right address', verified.email === f.email, String(verified.email));
+            assert('verification reports the right staff row', verified.staffId === f.staffId, String(verified.staffId));
+            assert('verification reports the right tenant', verified.restaurantId === f.restaurantId, String(verified.restaurantId));
 
-        for (const dead of issued.filter((t) => t !== survivor)) {
-            const attempt = await EmailVerificationService.verifyToken(dead);
-            assert('a superseded token never verifies', attempt.valid === false, attempt.error);
+            const replay = await EmailVerificationService.verifyToken(survivorToken);
+            assert('the surviving token cannot be replayed', replay.valid === false, replay.error);
+
+            for (const dead of issued.filter((t) => t !== survivorToken)) {
+                const attempt = await EmailVerificationService.verifyToken(dead);
+                assert('a superseded token never verifies', attempt.valid === false, attempt.error);
+            }
         }
 
-        assert('no live token is left after verification', (await unusedTokens(f.email)).length === 0);
+        assert('no live token is left after verification', (await unusedTokenCount(f.email)) === 0);
         await cleanup();
     }
 
@@ -177,7 +187,9 @@ async function runTests(): Promise<void> {
         assert('every other concurrent replay fails', failures.length === CONCURRENCY - 1, String(failures.length));
         assert('all failures report already_used', failures.every((r) => r.error === 'Verification token has already been used'));
 
-        const row = await prisma.email_verification_tokens.findUnique({ where: { token } });
+        const row = await prisma.email_verification_tokens.findUnique({
+            where: { token_hash: EmailVerificationService.hashToken(token) },
+        });
         assert('the token row is marked used', row?.used === true);
 
         const successAudits = await prisma.audit_logs.count({
@@ -190,7 +202,50 @@ async function runTests(): Promise<void> {
         });
         assert('every concurrent failure is audited', failAudits === CONCURRENCY - 1, String(failAudits));
 
-        assert('no live token remains after the race', (await unusedTokens(f.email)).length === 0);
+        assert('no live token remains after the race', (await unusedTokenCount(f.email)) === 0);
+        await cleanup();
+    }
+
+    console.log('\n--- newly issued tokens are stored as hashes only ---');
+    {
+        const f = await makeFixture();
+        const { token, tokenId } = await EmailVerificationService.createVerificationEmail(
+            f.email,
+            f.staffId,
+            f.restaurantId
+        );
+
+        // Raw token must NOT be persisted in the token table.
+        const row = await prisma.email_verification_tokens.findUnique({
+            where: { id: tokenId },
+            select: { token: true, token_hash: true, used: true },
+        });
+        assert('token column is NULL for newly issued tokens', row?.token === null);
+        assert('token_hash is SHA-256 (64 hex chars)', !!row?.token_hash && /^[0-9a-f]{64}$/.test(row.token_hash));
+        assert('token_hash matches SHA-256 of raw token',
+            row.token_hash === EmailVerificationService.hashToken(token));
+
+        // Raw token must NOT appear in audit records.
+        const audits = await prisma.audit_logs.findMany({
+            where: { entity_id: tokenId },
+            select: { details: true },
+        });
+        const auditBlob = JSON.stringify(audits);
+        assert('no raw token in audit records', !auditBlob.includes(token));
+        assert('no raw email in audit records', !auditBlob.includes(f.email));
+
+        // The raw token still verifies through hash lookup.
+        const verified = await EmailVerificationService.verifyToken(token);
+        assert('raw token verifies via hash lookup', verified.valid === true);
+        assert('verification reports correct address', verified.email === f.email);
+
+        // After verification, token is used.
+        const usedRow = await prisma.email_verification_tokens.findUnique({
+            where: { id: tokenId },
+            select: { used: true },
+        });
+        assert('token is marked used after verification', usedRow?.used === true);
+
         await cleanup();
     }
 
@@ -204,18 +259,28 @@ async function runTests(): Promise<void> {
             // Inside the same transaction the caller sees its own write, which
             // proves the token was created on the injected client, not a separate
             // connection that could have committed independently.
-            const visible = await tx.email_verification_tokens.findUnique({ where: { token: result.token } });
+            const visible = await tx.email_verification_tokens.findUnique({
+              where: { token_hash: EmailVerificationService.hashToken(result.token) },
+            });
             assert('the token was created on the injected transaction client', visible?.used === false);
             return result.token;
         });
 
-        const outsideRow = await prisma.email_verification_tokens.findUnique({ where: { token: outside } });
+        const outsideRow = await prisma.email_verification_tokens.findUnique({
+          where: { token_hash: EmailVerificationService.hashToken(outside) },
+        });
         assert('the pre-existing token was invalidated inside the caller transaction',
             outsideRow?.used === true, String(outsideRow?.used));
 
-        const live = await unusedTokens(f.email);
-        assert('exactly one live token after the caller transaction', live.length === 1, `live=${live.length}`);
-        assert('the caller transaction token is the survivor', live[0] === inside);
+        const liveCount = await unusedTokenCount(f.email);
+        assert('exactly one live token after the caller transaction', liveCount === 1, `liveCount=${liveCount}`);
+
+        // Verify the inside token is the one that survived (not used).
+        const insideRow = await prisma.email_verification_tokens.findUnique({
+            where: { token_hash: EmailVerificationService.hashToken(inside) },
+        });
+        assert('the caller transaction token is the survivor', insideRow?.used === false);
+
         await cleanup();
     }
 

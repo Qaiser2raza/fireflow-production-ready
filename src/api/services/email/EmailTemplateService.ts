@@ -1,14 +1,14 @@
 /**
  * EmailTemplateService — deterministic rendering from token-row id.
  *
- * The verification URL is derived from the public URL + the token row's `id`
- * (a stable UUID), NOT from the token string itself. The token string stays
- * in the database; only the row id is needed to render the link.
+ * The verification URL is derived from the public URL and the raw token.
+ * The raw token is passed via SendOptions.rawToken (populated from the
+ * delivery row's transient raw_token column) and cleared after dispatch.
+ * For backward compatibility with tokens issued before the hash migration,
+ * the adapter falls back to token_row.token if rawToken is not provided.
  *
- * This means:
- * - Retrying the same delivery produces the same URL (deterministic).
- * - The URL never contains random values or timestamps.
- * - The adapter never sees the plaintext token.
+ * The adapter never stores the raw token; it is only used to render the
+ * email body at dispatch time.
  */
 import { prisma } from '../../../shared/lib/prisma';
 
@@ -22,11 +22,14 @@ export interface RenderedEmail {
 export class EmailTemplateService {
   /**
    * Resolve the verification token row by id and render the email.
-   * The `token` column is read here only — it is never passed to the adapter.
+   * If `rawToken` is provided (from the delivery row's transient column),
+   * it is used directly. Otherwise falls back to token_row.token for
+   * pre-migration tokens that still store the raw value.
    */
   static async renderVerificationEmail(
     tokenId: string,
-    publicApiUrl: string
+    publicApiUrl: string,
+    rawToken?: string | null
   ): Promise<RenderedEmail> {
     const tokenRow = await prisma.email_verification_tokens.findUnique({
       where: { id: tokenId },
@@ -37,8 +40,12 @@ export class EmailTemplateService {
       throw new Error(`Verification token not found: ${tokenId}`);
     }
 
+    // Prefer the transient raw token from the delivery row; fall back to
+    // the stored plaintext token for pre-migration rows.
+    const token = rawToken || tokenRow.token;
+
     const base = publicApiUrl.replace(/\/$/, '');
-    const verifyUrl = `${base}/api/auth/verify-email?token=${encodeURIComponent(tokenRow.token)}`;
+    const verifyUrl = `${base}/api/auth/verify-email?token=${encodeURIComponent(token ?? '')}`;
 
     const html = `
 <!DOCTYPE html>
@@ -66,11 +73,13 @@ This link is valid for 48 hours.`;
 
   /**
    * Render the email for a delivery row by looking up the token id.
-   * The delivery row itself never stores the token or URL.
+   * The delivery row itself never stores the token or URL — raw_token is
+   * passed through SendOptions by the dispatcher.
    */
   static async renderForDelivery(
     deliveryId: string,
-    publicApiUrl: string
+    publicApiUrl: string,
+    rawToken?: string | null
   ): Promise<RenderedEmail> {
     const delivery = await prisma.email_deliveries.findUnique({
       where: { id: deliveryId },
@@ -88,7 +97,7 @@ This link is valid for 48 hours.`;
       if (!delivery.email_verification_token_id) {
         throw new Error(`Delivery ${deliveryId} has no verification token id`);
       }
-      return this.renderVerificationEmail(delivery.email_verification_token_id, publicApiUrl);
+      return this.renderVerificationEmail(delivery.email_verification_token_id, publicApiUrl, rawToken);
     }
 
     throw new Error(`Unknown template: ${delivery.template}`);

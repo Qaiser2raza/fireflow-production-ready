@@ -32,7 +32,8 @@ export class SmtpEmailAdapter implements EmailPort {
   async send(opts: SendOptions): Promise<SendResult> {
     const rendered = await EmailTemplateService.renderVerificationEmail(
       opts.verificationTokenId,
-      opts.publicApiUrl
+      opts.publicApiUrl,
+      opts.rawToken
     );
 
     const messageId = this.deterministicMessageId(opts.deliveryId);

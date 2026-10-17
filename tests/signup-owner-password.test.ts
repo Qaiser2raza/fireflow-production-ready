@@ -211,7 +211,7 @@ async function main() {
 
     // ---------- 6. VERIFICATION SETS BOTH FLAGS ----------
     const controller = new AuthController(prisma, new JwtService(), EmailVerificationService);
-    const token = artifacts[0].token;
+    const token = ok.verificationToken as string;
 
     const verifyRes = makeRes();
     await controller.verifyEmail({ body: { token } } as any, verifyRes as any);

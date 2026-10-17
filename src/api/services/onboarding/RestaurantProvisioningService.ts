@@ -4,7 +4,9 @@ import bcrypt from 'bcrypt';
 import { SubscriptionStatus } from '@prisma/client';
 import { platformAuthService } from '../platform/PlatformAuthService';
 import { EmailVerificationService } from '../EmailVerificationService';
+import { EmailTemplateService } from '../email/EmailTemplateService';
 import { EmailDeliveryService } from '../email/EmailDeliveryService';
+import { getEmailAdapter } from '../email/EmailAdapterFactory';
 import { BCRYPT_COST } from '../../controllers/AuthController';
 import { getTrialDays } from '../tenant/getTenantAccess';
 import { prisma } from '../../../shared/lib/prisma';
@@ -202,28 +204,17 @@ export class RestaurantProvisioningService {
           },
         });
 
-        // M035 Phase 1: Create 48-hour email verification token for the owner
-        const verificationToken = EmailVerificationService.generateToken();
-        const verificationExpiresAt = EmailVerificationService.getTokenExpiry();
-        const createdToken = await tx.email_verification_tokens.create({
-          data: {
-            email: normalizedEmail,
-            staff_id: ownerStaff.id,
-            restaurant_id: restaurant.id,
-            token: verificationToken,
-            expires_at: verificationExpiresAt,
-            used: false,
-          },
-        });
-
-        // Create the email delivery row INSIDE the provisioning transaction,
-        // so token + delivery are atomic: a failure rolls back the entire
-        // onboarding operation (no orphan token without a delivery).
-        const deliveryId = await EmailDeliveryService.createDelivery({
-          emailVerificationTokenId: createdToken.id,
-          template: 'email_verification',
-          restaurantId: restaurant.id,
-        }, tx);
+        // M035 Phase 1: Create 48-hour email verification token for the owner.
+        // Delegates to EmailVerificationService so the token is stored as a
+        // SHA-256 hash (token_hash) with the raw token passed transiently
+        // to the delivery for email rendering.
+        const { token: verificationToken, tokenId: createdTokenId, deliveryId } =
+          await EmailVerificationService.createVerificationEmail(
+            normalizedEmail,
+            ownerStaff.id,
+            restaurant.id,
+            tx
+          );
 
         const defaultSection = await tx.sections.create({
           data: {
@@ -352,10 +343,48 @@ export class RestaurantProvisioningService {
           },
           ownerInviteId: ownerInvite.id,
           verificationToken,
-          verificationTokenId: createdToken.id,
+          verificationTokenId: createdTokenId,
           deliveryId,
         };
       });
+
+      // Dispatch the verification email in memory after the transaction commits.
+      // The raw token is passed to the adapter and never persisted in the database.
+      if (result.verificationToken && result.deliveryId) {
+        const claimed = await EmailDeliveryService.claimForInlineSend(result.deliveryId);
+        if (!claimed) {
+          await EmailDeliveryService.markFailed(
+            result.deliveryId,
+            'Delivery already claimed by another process'
+          );
+        } else {
+          try {
+            const rendered = await EmailTemplateService.renderVerificationEmail(
+              result.verificationTokenId,
+              process.env.PUBLIC_API_URL || 'http://localhost:3001',
+              result.verificationToken
+            );
+            const sendResult = await getEmailAdapter().send({
+              to: rendered.to,
+              verificationTokenId: result.verificationTokenId,
+              rawToken: result.verificationToken,
+              template: 'email_verification',
+              publicApiUrl: process.env.PUBLIC_API_URL || 'http://localhost:3001',
+              deliveryId: result.deliveryId,
+            });
+            if (sendResult.ok) {
+              await EmailDeliveryService.markSent(result.deliveryId, sendResult.provider_message_id);
+            } else {
+              await EmailDeliveryService.markFailed(result.deliveryId, sendResult.error);
+            }
+          } catch (dispatchErr) {
+            await EmailDeliveryService.markFailed(
+              result.deliveryId,
+              (dispatchErr as Error)?.message || 'Dispatch failed'
+            );
+          }
+        }
+      }
 
       // Development convenience only: no-ops in production and whenever an
       // email provider is configured. The token never leaves the server.

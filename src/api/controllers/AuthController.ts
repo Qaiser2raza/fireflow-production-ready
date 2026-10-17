@@ -13,6 +13,10 @@ import {
   getTenantAccess,
   TENANT_ACCESS_BLOCKED_CODE,
 } from '../services/tenant/getTenantAccess';
+import { EmailTemplateService } from '../services/email/EmailTemplateService';
+import { EmailDeliveryService } from '../services/email/EmailDeliveryService';
+import { getEmailAdapter } from '../services/email/EmailAdapterFactory';
+import { getPublicApiUrl } from '../../config/env';
 
 // Shared bcrypt cost for every credential hash in the system (login, reset,
 // provisioning). Provisioning imports this so identity hashes cannot drift.
@@ -192,11 +196,52 @@ export class AuthController {
       });
 
       // Create an email verification token record (48h expiry)
-      await this.emailVerificationService.createVerificationEmail(
+      const verificationResult = await this.emailVerificationService.createVerificationEmail(
         normalizedEmail,
         staff.id,
         restaurant_id
       );
+
+      // Dispatch the verification email in memory after the transaction commits.
+      // The raw token is passed to the adapter and never persisted in the database.
+      if (verificationResult.token && verificationResult.deliveryId) {
+        // Atomically claim the delivery (PENDING → PROCESSING) so the inline
+        // sender is the exclusive sender. The generic dispatcher never claims
+        // email_verification deliveries.
+        const claimed = await EmailDeliveryService.claimForInlineSend(verificationResult.deliveryId);
+        if (!claimed) {
+          await EmailDeliveryService.markFailed(
+            verificationResult.deliveryId,
+            'Delivery already claimed by another process'
+          );
+        } else {
+          try {
+            const rendered = await EmailTemplateService.renderVerificationEmail(
+              verificationResult.tokenId,
+              getPublicApiUrl(),
+              verificationResult.token
+            );
+            const sendResult = await getEmailAdapter().send({
+              to: rendered.to,
+              verificationTokenId: verificationResult.tokenId,
+              rawToken: verificationResult.token,
+              template: 'email_verification',
+              publicApiUrl: getPublicApiUrl(),
+              deliveryId: verificationResult.deliveryId,
+            });
+            if (sendResult.ok) {
+              await EmailDeliveryService.markSent(verificationResult.deliveryId, sendResult.provider_message_id);
+            } else {
+              await EmailDeliveryService.markFailed(verificationResult.deliveryId, sendResult.error);
+            }
+          } catch (dispatchErr) {
+            await EmailDeliveryService.markFailed(
+              verificationResult.deliveryId,
+              (dispatchErr as Error)?.message || 'Dispatch failed'
+            );
+          }
+        }
+      }
 
       res.status(201).json({
         success: true,
@@ -963,11 +1008,48 @@ export class AuthController {
       ]);
 
       if (invite || staff) {
-        await this.emailVerificationService.createVerificationEmail(
+        const verificationResult = await this.emailVerificationService.createVerificationEmail(
           normalizedEmail,
           staff?.id || null,
           invite?.restaurant_id || staff?.restaurant_id || null
         );
+
+        // Dispatch the verification email in memory after the transaction commits.
+        if (verificationResult.token && verificationResult.deliveryId) {
+          const claimed = await EmailDeliveryService.claimForInlineSend(verificationResult.deliveryId);
+          if (!claimed) {
+            await EmailDeliveryService.markFailed(
+              verificationResult.deliveryId,
+              'Delivery already claimed by another process'
+            );
+          } else {
+            try {
+              const rendered = await EmailTemplateService.renderVerificationEmail(
+                verificationResult.tokenId,
+                getPublicApiUrl(),
+                verificationResult.token
+              );
+              const sendResult = await getEmailAdapter().send({
+                to: rendered.to,
+                verificationTokenId: verificationResult.tokenId,
+                rawToken: verificationResult.token,
+                template: 'email_verification',
+                publicApiUrl: getPublicApiUrl(),
+                deliveryId: verificationResult.deliveryId,
+              });
+              if (sendResult.ok) {
+                await EmailDeliveryService.markSent(verificationResult.deliveryId, sendResult.provider_message_id);
+              } else {
+                await EmailDeliveryService.markFailed(verificationResult.deliveryId, sendResult.error);
+              }
+            } catch (dispatchErr) {
+              await EmailDeliveryService.markFailed(
+                verificationResult.deliveryId,
+                (dispatchErr as Error)?.message || 'Dispatch failed'
+              );
+            }
+          }
+        }
       }
 
       res.json({

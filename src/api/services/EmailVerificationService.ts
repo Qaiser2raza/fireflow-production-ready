@@ -38,6 +38,13 @@ export class EmailVerificationService {
   }
 
   /**
+   * Returns the SHA-256 hash of a raw verification token for at-rest storage.
+   */
+  static hashToken(token: string): string {
+    return crypto.createHash('sha256').update(token).digest('hex');
+  }
+
+  /**
    * Returns a timestamp 48 hours from the current moment.
    */
   static getTokenExpiry(): Date {
@@ -61,6 +68,17 @@ export class EmailVerificationService {
    * `pg_advisory_xact_lock` is released at transaction end, so an aborted mint
    * cannot strand it.
    *
+   * Task 06B commit 1: newly issued tokens store only their SHA-256 hash
+   * (`token_hash`). The raw `token` column is left NULL for new rows so a
+   * database dump cannot expose live verification links. Tokens issued before
+   * this change retain their plaintext `token` and `token_hash` = NULL;
+   * verification falls back to the plaintext column for those rows.
+   *
+   * The raw token is still returned to the caller (needed for the email link
+   * and dev console) but is not persisted in the `email_verification_tokens`
+   * table. It is passed to `EmailDeliveryService.createDelivery` as `rawToken`
+   * for transient use during email dispatch.
+   *
    * The lock only serializes when it is taken in a transaction. A caller that
    * already holds one passes its client in; a caller that does not gets a fresh
    * transaction here. Passing the base client rather than a transaction client
@@ -75,6 +93,7 @@ export class EmailVerificationService {
   ): Promise<VerificationTokenResult> {
     const normalizedEmail = email.toLowerCase().trim();
     const token = this.generateToken();
+    const tokenHash = this.hashToken(token);
     const expiresAt = this.getTokenExpiry();
 
     const invalidateThenCreate = async (client: VerificationDb): Promise<string> => {
@@ -96,7 +115,8 @@ export class EmailVerificationService {
           email: normalizedEmail,
           staff_id: staffId || null,
           restaurant_id: restaurantId || null,
-          token,
+          token: null,
+          token_hash: tokenHash,
           expires_at: expiresAt,
           used: false,
         },
@@ -155,13 +175,26 @@ export class EmailVerificationService {
 
   /**
    * Finds an unused, non-expired verification token record.
+   * Looks up by SHA-256 hash first; falls back to the plaintext `token`
+   * column for tokens issued before the hash migration.
    */
   static async findActiveToken(token: string) {
     if (!token || typeof token !== 'string') return null;
 
-    const record = await prisma.email_verification_tokens.findUnique({
-      where: { token: token.trim() },
+    const trimmed = token.trim();
+    const tokenHash = this.hashToken(trimmed);
+
+    // Primary lookup by hash (new tokens store only the hash).
+    let record = await prisma.email_verification_tokens.findUnique({
+      where: { token_hash: tokenHash },
     });
+
+    // Fallback to plaintext token for outstanding pre-migration tokens.
+    if (!record) {
+      record = await prisma.email_verification_tokens.findUnique({
+        where: { token: trimmed },
+      });
+    }
 
     if (!record) return null;
     if (record.used) return null;
@@ -187,12 +220,20 @@ export class EmailVerificationService {
     }
 
     const trimmed = token.trim();
+    const tokenHash = this.hashToken(trimmed);
     const now = new Date();
 
     return await prisma.$transaction(async (tx) => {
-      const record = await tx.email_verification_tokens.findUnique({
-        where: { token: trimmed },
+      // Look up by hash first (new tokens), then fall back to plaintext
+      // (outstanding pre-migration tokens).
+      let record = await tx.email_verification_tokens.findUnique({
+        where: { token_hash: tokenHash },
       });
+      if (!record) {
+        record = await tx.email_verification_tokens.findUnique({
+          where: { token: trimmed },
+        });
+      }
 
       if (!record) {
         await tx.audit_logs.create({

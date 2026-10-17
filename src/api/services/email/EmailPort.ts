@@ -22,6 +22,9 @@ export interface SendOptions {
   to: string;
   /** The verification token id — the adapter renders the URL from this, never from a raw token. */
   verificationTokenId: string;
+  /** Transient raw verification token for email rendering during dispatch.
+   *  Supplied by the caller in memory; never persisted in the database. */
+  rawToken?: string | null;
   /** Template identifier (e.g. 'email_verification'). */
   template: string;
   /** The public base URL (no trailing slash). */
