@@ -35,6 +35,29 @@ export interface LogEntry {
   };
 }
 
+/**
+ * Redacts verification-token values from request query metadata.
+ * Matches `token` keys case-insensitively (token, Token, TOKEN).
+ * Returns a new object; does not mutate the input.
+ */
+export function sanitizeRequestQuery(query: any): any {
+  if (query === null || query === undefined) return query;
+  if (Array.isArray(query)) return query.map(item => sanitizeRequestQuery(item));
+  if (typeof query !== 'object') return query;
+
+  const sanitized: Record<string, any> = {};
+  for (const [key, value] of Object.entries(query)) {
+    if (/^token$/i.test(key)) {
+      sanitized[key] = '[REDACTED]';
+    } else if (typeof value === 'object' && value !== null) {
+      sanitized[key] = sanitizeRequestQuery(value);
+    } else {
+      sanitized[key] = value;
+    }
+  }
+  return sanitized;
+}
+
 class EnterpriseLogger {
   private static instance: EnterpriseLogger;
   private logQueue: LogEntry[] = [];
@@ -70,8 +93,14 @@ class EnterpriseLogger {
   }
 
   log(entry: Omit<LogEntry, 'timestamp'>, logToConsole = true): void {
+    const metadata = entry.metadata ? { ...entry.metadata } : undefined;
+    if (metadata && metadata.query) {
+      metadata.query = sanitizeRequestQuery(metadata.query);
+    }
+
     const fullEntry: LogEntry = {
       ...entry,
+      metadata,
       timestamp: new Date().toISOString()
     };
 
@@ -102,6 +131,20 @@ class EnterpriseLogger {
     if (entry.level === LogLevel.CRITICAL) {
       this.flush().catch(err => console.error('Failed to flush critical log:', err));
     }
+  }
+
+  /**
+   * For test assertion only. Returns a shallow copy of queued log entries.
+   */
+  getLogQueueForTests(): LogEntry[] {
+    return [...this.logQueue];
+  }
+
+  /**
+   * For test cleanup only. Clears the queued log entries.
+   */
+  clearLogQueueForTests(): void {
+    this.logQueue = [];
   }
 
   /**

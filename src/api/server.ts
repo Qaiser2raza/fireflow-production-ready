@@ -718,7 +718,7 @@ app.post('/api/auth/login', loginLimiter, authController.login.bind(authControll
 // Cloud-identity second step for accounts with more than one restaurant.
 app.post('/api/auth/select-restaurant', loginLimiter, authController.selectRestaurant.bind(authController));
 app.post('/api/auth/register', authMiddleware, tenantAccessMiddleware, requireRole('MANAGER', 'ADMIN', 'SUPER_ADMIN'), authController.register.bind(authController));
-app.post('/api/auth/verify-email', authController.verifyEmail.bind(authController));
+app.post('/api/auth/verify-email', express.urlencoded({ extended: false }), authController.verifyEmail.bind(authController));
 app.post('/api/auth/resend-verification', authController.resendVerification.bind(authController));
 app.post('/api/auth/change-password', authMiddleware, tenantAccessMiddleware, authController.changePassword.bind(authController));
 app.post('/api/auth/password-reset/request', authController.requestPasswordReset.bind(authController));

@@ -32,6 +32,18 @@ const resendVerificationTracker = new Map<string, number[]>();
 const resetPasswordRateLimitTracker = new Map<string, number[]>();
 
 /**
+ * HTML escape helper to safely embed untrusted inputs in HTML responses.
+ */
+export function escapeHtml(str: string): string {
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+/**
  * Clears the in-memory auth rate-limit trackers.
  * Exported for regression tests only; the application never calls it.
  */
@@ -912,63 +924,101 @@ export class AuthController {
 
   /**
    * POST /api/auth/verify-email
+   * Consumes a single-use verification token and marks account/invite/staff verified.
+   * Accepts JSON payloads ({ token }) or form submissions (application/x-www-form-urlencoded).
+   * Returns JSON for API clients or a rendered HTML confirmation page for browser clients.
    */
   async verifyEmail(req: Request, res: Response): Promise<void> {
+    const wantsHtml = Boolean(
+      (typeof req.is === 'function' && req.is('application/x-www-form-urlencoded')) ||
+      (typeof req.headers?.accept === 'string' && req.headers.accept.includes('text/html'))
+    );
+
+    const renderHtmlResponse = (status: number, title: string, message: string, ok: boolean) => {
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Referrer-Policy', 'no-referrer');
+      const page = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(title)}</title></head><body style="font-family:system-ui,sans-serif;background:#020617;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0"><main style="max-width:32rem;padding:2rem;border:1px solid #1e293b;border-radius:1rem;background:#0f172a"><h1 style="font-size:1.25rem;margin:0 0 .75rem;color:${ok ? '#34d399' : '#f87171'}">${escapeHtml(title)}</h1><p style="font-size:.875rem;line-height:1.6;margin:0">${escapeHtml(message)}</p></main></body></html>`;
+      res.status(status).type('text/html').send(page);
+    };
+
     try {
-      const { token } = req.body;
-      if (!token || typeof token !== 'string') {
-        res.status(400).json({ error: 'Verification token is required' });
+      const token = req.body?.token;
+      if (!token || typeof token !== 'string' || !token.trim()) {
+        if (wantsHtml) {
+          renderHtmlResponse(400, 'Verification failed', 'Verification token is required', false);
+        } else {
+          res.status(400).json({ error: 'Verification token is required' });
+        }
         return;
       }
 
-      const result = await this.emailVerificationService.verifyToken(token);
+      const result = await this.emailVerificationService.verifyToken(token.trim());
       if (!result.valid || !result.email) {
-        res.status(400).json({ error: result.error || 'Invalid or expired verification token' });
+        if (wantsHtml) {
+          renderHtmlResponse(
+            400,
+            'Verification failed',
+            result.error || 'This verification link is invalid or has expired. Request a new one from the sign-in screen.',
+            false
+          );
+        } else {
+          res.status(400).json({ error: result.error || 'Invalid or expired verification token' });
+        }
         return;
       }
 
       await this.applyVerification(result.email, result.staffId);
 
-      res.json({
-        success: true,
-        message: 'Email verified successfully',
-        email: result.email
-      });
+      if (wantsHtml) {
+        renderHtmlResponse(
+          200,
+          'Email verified',
+          'Your account is verified. You can now sign in with your email and password.',
+          true
+        );
+      } else {
+        res.json({
+          success: true,
+          message: 'Email verified successfully',
+          email: result.email
+        });
+      }
     } catch (err: any) {
       console.error('[AUTH_CONTROLLER] verifyEmail error:', err);
-      res.status(500).json({ error: 'Email verification failed' });
+      if (wantsHtml) {
+        renderHtmlResponse(500, 'Verification failed', 'Email verification failed', false);
+      } else {
+        res.status(500).json({ error: 'Email verification failed' });
+      }
     }
   }
 
   /**
    * GET /api/auth/verify-email?token=...
-   * Browser entry point for the verification link printed in development.
-   * Consumes the same single-use token as the POST endpoint and renders a
-   * minimal confirmation page. Never echoes the token back in the response.
+   * Entry point for verification links in emails.
+   * Strictly read-only: does not consume tokens, does not mutate account
+   * or invitation state, and does not query the database (preventing oracle probing).
+   * Renders an explicit confirmation page with a form that submits POST /api/auth/verify-email.
+   * Sets Cache-Control: no-store and Referrer-Policy: no-referrer.
    */
   async verifyEmailLink(req: Request, res: Response): Promise<void> {
-    const token = typeof req.query.token === 'string' ? req.query.token : '';
-    const page = (title: string, message: string, ok: boolean) => `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title></head><body style="font-family:system-ui,sans-serif;background:#020617;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0"><main style="max-width:32rem;padding:2rem;border:1px solid #1e293b;border-radius:1rem;background:#0f172a"><h1 style="font-size:1.25rem;margin:0 0 .75rem;color:${ok ? '#34d399' : '#f87171'}">${title}</h1><p style="font-size:.875rem;line-height:1.6;margin:0">${message}</p></main></body></html>`;
+    const token = typeof req.query?.token === 'string' ? req.query.token : '';
 
-    try {
-      if (!token) {
-        res.status(400).send(page('Verification link invalid', 'This link is missing its verification token.', false));
-        return;
-      }
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Referrer-Policy', 'no-referrer');
 
-      const result = await this.emailVerificationService.verifyToken(token);
-      if (!result.valid || !result.email) {
-        res.status(400).send(page('Verification failed', result.error || 'This verification link is invalid or has expired. Request a new one from the sign-in screen.', false));
-        return;
-      }
+    const statusPage = (title: string, message: string, ok: boolean) =>
+      `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(title)}</title></head><body style="font-family:system-ui,sans-serif;background:#020617;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0"><main style="max-width:32rem;padding:2rem;border:1px solid #1e293b;border-radius:1rem;background:#0f172a"><h1 style="font-size:1.25rem;margin:0 0 .75rem;color:${ok ? '#34d399' : '#f87171'}">${escapeHtml(title)}</h1><p style="font-size:.875rem;line-height:1.6;margin:0">${escapeHtml(message)}</p></main></body></html>`;
 
-      await this.applyVerification(result.email, result.staffId);
-
-      res.status(200).send(page('Email verified', 'Your account is verified. You can now sign in with your email and password.', true));
-    } catch (err: any) {
-      console.error('[AUTH_CONTROLLER] verifyEmailLink error:', err.message);
-      res.status(500).send(page('Verification failed', 'Something went wrong while verifying your account.', false));
+    if (!token || !token.trim()) {
+      res.status(400).type('text/html').send(statusPage('Verification link invalid', 'This link is missing its verification token.', false));
+      return;
     }
+
+    const escapedToken = escapeHtml(token.trim());
+    const confirmPage = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Confirm Email Verification</title></head><body style="font-family:system-ui,sans-serif;background:#020617;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0"><main style="max-width:32rem;padding:2rem;border:1px solid #1e293b;border-radius:1rem;background:#0f172a;text-align:center"><h1 style="font-size:1.25rem;margin:0 0 .75rem;color:#f8fafc">Confirm Email Verification</h1><p style="font-size:.875rem;line-height:1.6;margin:0 0 1.5rem;color:#94a3b8">Click the button below to complete verifying your email address.</p><form method="POST" action="/api/auth/verify-email"><input type="hidden" name="token" value="${escapedToken}" /><button type="submit" style="background:#3b82f6;color:#ffffff;border:none;border-radius:0.5rem;padding:0.75rem 1.5rem;font-size:0.875rem;font-weight:600;cursor:pointer">Confirm email</button></form></main></body></html>`;
+
+    res.status(200).type('text/html').send(confirmPage);
   }
 
   /**

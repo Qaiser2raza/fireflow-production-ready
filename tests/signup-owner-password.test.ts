@@ -234,7 +234,14 @@ async function main() {
 
     const linkOkRes = makeRes();
     await controller.verifyEmailLink({ query: { token: 'not-a-real-token' } } as any, linkOkRes as any);
-    assert('Unknown verification link token rejected', linkOkRes.statusCode === 400, String(linkOkRes.statusCode));
+    assert('Verification link GET displays confirmation form without DB query', linkOkRes.statusCode === 200, String(linkOkRes.statusCode));
+    assert('Confirmation form carries Confirm email button', String(linkOkRes.body || '').includes('Confirm email'));
+    assert('Confirmation form has no-store cache control', linkOkRes.headers['Cache-Control'] === 'no-store');
+    assert('Confirmation form has no-referrer policy', linkOkRes.headers['Referrer-Policy'] === 'no-referrer');
+
+    const invalidPostRes = makeRes();
+    await controller.verifyEmail({ body: { token: 'not-a-real-token' } } as any, invalidPostRes as any);
+    assert('Unknown verification token rejected on POST', invalidPostRes.statusCode === 400, String(invalidPostRes.statusCode));
 
     const inviteAfter = await prisma.owner_invites.findUnique({ where: { id: ok.ownerInviteId } });
     assert('owner_invite marked VERIFIED', inviteAfter?.state === 'VERIFIED', inviteAfter?.state);
