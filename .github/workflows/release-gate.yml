@@ -7,7 +7,52 @@ on:
   workflow_dispatch:
 
 jobs:
+  fixture-cleanup-postgres:
+    name: Fixture cleanup PostgreSQL integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: fixture-ci-only
+          POSTGRES_DB: fireflow_gate
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      CI: 'true'
+      NODE_ENV: test
+      DATABASE_URL: postgresql://postgres:fixture-ci-only@localhost:5432/fireflow_gate?schema=public
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - run: npm ci
+
+      - name: Regenerate Prisma client
+        run: npx prisma generate
+
+      - name: Apply migrations to isolated service database
+        run: npx prisma migrate deploy
+
+      - name: Run fixture cleanup PostgreSQL integration test
+        run: npm run test:safe -- tests/fixture-cleanup.postgres.test.ts
+
   gate:
+    if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-latest
 
     services:
