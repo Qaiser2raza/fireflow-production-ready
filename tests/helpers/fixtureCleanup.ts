@@ -28,6 +28,8 @@ const handleStates = new WeakMap<object, { scope: object; restaurantId: string }
 
 async function deleteFixtureTenant(prisma: PrismaClient, restaurantId: string): Promise<void> {
     await prisma.$transaction(async (tx) => {
+        // Server-side statement cancellation plus an interactive-transaction
+        // deadline bound lock waits and roll back the whole fixture deletion.
         await tx.$executeRaw`SET LOCAL statement_timeout = '45000ms'`;
         const lockedTenants = await tx.$queryRaw<Array<{ id: string; slug: string }>>`
             SELECT "id", "slug"
@@ -165,6 +167,8 @@ export function createFixtureCleanupScope(prisma: PrismaClient): FixtureCleanupS
             }
             const cleanup = (async () => {
                 await deleteFixtureTenant(prisma, fixture.restaurantId);
+                // Consume only after commit. A failed or timed-out transaction
+                // leaves this registered handle retryable by this same scope.
                 state.handles.delete(handle);
                 handleStates.delete(handle as object);
             })();
