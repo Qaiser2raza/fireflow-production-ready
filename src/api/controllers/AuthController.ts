@@ -289,19 +289,42 @@ export class AuthController {
       });
 
       if (!staff || !staff.restaurants || !staff.restaurants.is_active) {
-        // Burn timing equalization compare
-        await bcrypt.compare(pin || '000000', DUMMY_PIN_HASH).catch(() => false);
+        // Burn timing equalization compare matching the submitted auth mode
+        if (isPinMode) {
+          await bcrypt.compare(pin || '000000', DUMMY_PIN_HASH).catch(() => false);
+        } else {
+          await bcrypt.compare(password || '', DUMMY_PASSWORD_HASH).catch(() => false);
+        }
         res.status(401).json({ error: 'Invalid credentials' });
         return;
       }
 
       const now = Date.now();
 
-      // Check account lock
+      // Check account lock (generic 401 + timing equalization + internal audit)
       if (staff.locked_until && staff.locked_until.getTime() > now) {
-        res.status(403).json({
-          error: 'Account is temporarily locked due to multiple failed attempts. Please try again later.'
+        if (isPinMode) {
+          await bcrypt.compare(pin || '000000', staff.hashed_pin || DUMMY_PIN_HASH).catch(() => false);
+        } else {
+          await bcrypt.compare(password || '', staff.password_hash || DUMMY_PASSWORD_HASH).catch(() => false);
+        }
+
+        await this.prisma.audit_logs.create({
+          data: {
+            restaurant_id: staff.restaurant_id,
+            staff_id: staff.id,
+            action_type: 'STAFF_LOGIN_FAILED',
+            entity_type: 'STAFF',
+            entity_id: staff.id,
+            details: {
+              reason: 'account_locked',
+              mode: isPasswordMode ? 'password' : 'pin',
+              ip_address: ipAddress,
+            },
+          },
         });
+
+        res.status(401).json({ error: 'Invalid credentials' });
         return;
       }
 
@@ -341,6 +364,7 @@ export class AuthController {
       if (isPasswordMode) {
         if (!staff.password_hash) {
           // No password hash configured yet
+          await bcrypt.compare(password, DUMMY_PASSWORD_HASH).catch(() => false);
           res.status(401).json({ error: 'Invalid credentials' });
           return;
         }
@@ -362,14 +386,29 @@ export class AuthController {
       // Handle FAST-AUTH MODE (Email + PIN)
       if (isPinMode) {
         if (!device || !await this.staffDeviceService.isTrusted(staff.id, staff.restaurant_id, device.fingerprint)) {
-          res.status(403).json({
-            error: 'PIN login is only permitted on paired, trusted devices. Please sign in with email and password.',
-            code: 'DEVICE_NOT_TRUSTED'
+          await bcrypt.compare(pin, staff.hashed_pin || DUMMY_PIN_HASH).catch(() => false);
+
+          await this.prisma.audit_logs.create({
+            data: {
+              restaurant_id: staff.restaurant_id,
+              staff_id: staff.id,
+              action_type: 'STAFF_LOGIN_FAILED',
+              entity_type: 'STAFF',
+              entity_id: staff.id,
+              details: {
+                reason: 'device_not_trusted',
+                mode: 'pin',
+                ip_address: ipAddress,
+              },
+            },
           });
+
+          res.status(401).json({ error: 'Invalid credentials' });
           return;
         }
 
         if (!staff.hashed_pin) {
+          await bcrypt.compare(pin, DUMMY_PIN_HASH).catch(() => false);
           res.status(401).json({ error: 'Invalid credentials' });
           return;
         }
@@ -384,6 +423,30 @@ export class AuthController {
           await this.prisma.staff.update({ where: { id: staff.id }, data: updateData });
 
           res.status(401).json({ error: 'Invalid credentials' });
+          return;
+        }
+
+        if (staff.pin_expires_at && staff.pin_expires_at.getTime() <= now) {
+          await this.prisma.audit_logs.create({
+            data: {
+              restaurant_id: staff.restaurant_id,
+              staff_id: staff.id,
+              action_type: 'STAFF_LOGIN_FAILED',
+              entity_type: 'STAFF',
+              entity_id: staff.id,
+              details: {
+                reason: 'pin_expired',
+                mode: 'pin',
+                ip_address: ipAddress,
+              },
+            },
+          });
+
+          res.status(403).json({
+            error: 'PIN_EXPIRED',
+            code: 'PIN_EXPIRED',
+            message: 'This PIN has expired and cannot be used. Request a new PIN from FireFlow support.',
+          });
           return;
         }
       }

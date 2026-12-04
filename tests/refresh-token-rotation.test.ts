@@ -31,8 +31,8 @@ async function cleanupRestaurant(restaurantId: string) {
         prisma.fbr_sync_logs.deleteMany({ where: { restaurant_id: restaurantId } }),
         prisma.fiscal_documents.deleteMany({ where: { restaurant_id: restaurantId } }),
         prisma.fiscal_attempts.deleteMany({ where: { restaurant_id: restaurantId } }),
-        prisma.payments.deleteMany({ where: { restaurant_id: restaurantId } }),
         prisma.payment_attempts.deleteMany({ where: { restaurant_id: restaurantId } }),
+        prisma.payments.deleteMany({ where: { restaurant_id: restaurantId } }),
         prisma.integration_deliveries.deleteMany({ where: { restaurant_id: restaurantId } }),
         prisma.integrations.deleteMany({ where: { restaurant_id: restaurantId } }),
         prisma.outbox.deleteMany({ where: { restaurant_id: restaurantId } }),
@@ -90,9 +90,18 @@ async function cleanupRestaurant(restaurantId: string) {
     ]);
 }
 
-async function cleanupAllRestaurants() {
-    const all = await prisma.restaurants.findMany({ select: { id: true } });
-    for (const r of all) {
+async function cleanupOwnTestRestaurants() {
+    const stale = await prisma.restaurants.findMany({
+        where: {
+            slug: { startsWith: 'refresh-token-' },
+            AND: [
+                { slug: { not: 'fireflow-showcase' } },
+                { NOT: { slug: { startsWith: 'fireflow-test-' } } },
+            ],
+        },
+        select: { id: true },
+    });
+    for (const r of stale) {
         await cleanupRestaurant(r.id);
     }
 }
@@ -163,7 +172,7 @@ async function logoutStaff(staffId: string, restaurantId: string, refreshToken: 
 async function runTests() {
     console.log('--- STARTING REFRESH TOKEN ROTATION TESTS ---\n');
 
-    await cleanupAllRestaurants();
+    await cleanupOwnTestRestaurants();
 
     // Provision a restaurant
     const result = await restaurantProvisioningService.provisionRestaurant({
@@ -365,12 +374,11 @@ async function runTests() {
     // ==========================================
     console.log('\n[Test 9] Inactive restaurant refresh rejected');
     try {
+        const staff = await createTestStaff(restaurantId, 'Active Staff 9', 'MANAGER', '999999', 'active');
         await prisma.restaurants.update({
             where: { id: restaurantId },
             data: { is_active: false },
         });
-
-        const staff = await createTestStaff(restaurantId, 'Active Staff 9', 'MANAGER', '999999', 'active');
         const { token: fakeRefresh } = await refreshTokenService.createStaffRefreshToken(staff.id, restaurantId);
 
         const refreshResult = await refreshStaff(fakeRefresh);

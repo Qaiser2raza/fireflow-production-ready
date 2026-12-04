@@ -82,6 +82,7 @@ async function main() {
         assert('C6: legacy tenant operations unblocked', [200, 201].includes(legacyOp.status), String(legacyOp.status));
 
         // ========== CASE 4: expired unused PIN ==========
+        const refreshBeforeExpired = await prisma.refresh_tokens.count({ where: { staff_id: expiredStaff.id } });
         const invalidExpiredAttempt = await login('000000', rLegacy.id, 'ExpiredHolder');
         assert('C4: wrong PIN does not reveal expiry',
             invalidExpiredAttempt.status === 401 && invalidExpiredAttempt.data?.error === 'Invalid credentials'
@@ -96,7 +97,7 @@ async function main() {
         });
         assert('C4: expiry audited without secrets', (expiredAudit?.details as any)?.reason === 'pin_expired');
         assert('C4: expired PIN creates no refresh-token family',
-            await prisma.refresh_tokens.count({ where: { staff_id: expiredStaff.id } }) === 0);
+            await prisma.refresh_tokens.count({ where: { staff_id: expiredStaff.id } }) === refreshBeforeExpired);
         const expiredAuth = authByName.get(expiredStaff.name)!;
         const passwordLogin = await loginStaffWithPassword(`${BASE}/api/auth/login`, expiredAuth);
         assert('C4: expired temporary PIN does not block password authentication',
