@@ -16,6 +16,7 @@ import 'dotenv/config';
 import { ACTIVE } from './helpers/tenantFixtures';
 import bcrypt from 'bcrypt';
 import { PrismaClient } from '@prisma/client';
+import { enrollStaffDevice, loginStaffWithPassword, loginStaffWithPin, prepareStaffAuthFixture, type StaffAuthFixture } from './helpers/staffAuthFixtures';
 
 const prisma = new PrismaClient();
 const BASE = 'http://localhost:3001';
@@ -51,12 +52,22 @@ async function main() {
         data: {
             restaurant_id: rLegacy.id, name: 'ExpiredHolder', role: 'CASHIER', pin: '',
             hashed_pin: expiredHash, status: 'active',
+            must_change_pin: true,
             pin_expires_at: new Date(Date.now() - 60_000)
         }
     });
-
-    const login = async (pin: string, rid: string, name: string) =>
-        j('POST', '/api/auth/login', { pin, restaurant_id: rid, staff_name: name });
+    const authByName = new Map<string, StaffAuthFixture>();
+    for (const staff of [sa, plainMgr, legacyStaff, expiredStaff]) {
+        const auth = await prepareStaffAuthFixture(prisma, staff.id);
+        authByName.set(staff.name, auth);
+        await enrollStaffDevice(`${BASE}/api/auth/login`, auth);
+    }
+    const login = async (pin: string, _rid: string, name: string) => {
+        const auth = authByName.get(name);
+        if (!auth) throw new Error(`Missing auth fixture for ${name}`);
+        const result = await loginStaffWithPin(`${BASE}/api/auth/login`, auth, pin);
+        return { status: result.status, data: result.body };
+    };
     const superLogin = await login('121212', rVault.id, 'SuperP2');
     const superTok: string = superLogin.data?.tokens?.access_token;
     const mgrTok: string = (await login('333444', rMgrT.id, 'PlainMgrP2')).data?.tokens?.access_token;
@@ -71,8 +82,12 @@ async function main() {
         assert('C6: legacy tenant operations unblocked', [200, 201].includes(legacyOp.status), String(legacyOp.status));
 
         // ========== CASE 4: expired unused PIN ==========
+        const invalidExpiredAttempt = await login('000000', rLegacy.id, 'ExpiredHolder');
+        assert('C4: wrong PIN does not reveal expiry',
+            invalidExpiredAttempt.status === 401 && invalidExpiredAttempt.data?.error === 'Invalid credentials'
+                && invalidExpiredAttempt.data?.code !== 'PIN_EXPIRED');
         const expiredAttempt = await login('555555', rLegacy.id, 'ExpiredHolder');
-        assert('C4: expired PIN rejected with 403', expiredAttempt.status === 403);
+        assert('C4: expired PIN rejected with 403', expiredAttempt.status === 403 && expiredAttempt.data?.error === 'PIN_EXPIRED');
         assert('C4: code PIN_EXPIRED (distinct)', expiredAttempt.data?.code === 'PIN_EXPIRED');
         assert('C4: no tokens issued', !expiredAttempt.data?.tokens);
         const expiredAudit = await prisma.audit_logs.findFirst({
@@ -80,6 +95,18 @@ async function main() {
             orderBy: { created_at: 'desc' }
         });
         assert('C4: expiry audited without secrets', (expiredAudit?.details as any)?.reason === 'pin_expired');
+        assert('C4: expired PIN creates no refresh-token family',
+            await prisma.refresh_tokens.count({ where: { staff_id: expiredStaff.id } }) === 0);
+        const expiredAuth = authByName.get(expiredStaff.name)!;
+        const passwordLogin = await loginStaffWithPassword(`${BASE}/api/auth/login`, expiredAuth);
+        assert('C4: expired temporary PIN does not block password authentication',
+            passwordLogin.status === 200 && !!passwordLogin.body?.tokens?.access_token);
+        const expiryAfterPasswordLogin = await prisma.staff.findUnique({
+            where: { id: expiredStaff.id },
+            select: { pin_expires_at: true },
+        });
+        assert('C4: password authentication does not rewrite PIN expiry',
+            expiryAfterPasswordLogin?.pin_expires_at?.getTime() === expiredStaff.pin_expires_at?.getTime());
 
         // ========== CASE 1+3: fresh provision lifecycle ==========
         const prov = await j('POST', '/api/super-admin/restaurants/provision', {
@@ -89,6 +116,12 @@ async function main() {
         assert('C1: provision succeeds', prov.status === 201, String(prov.status));
         const rid: string = prov.data.restaurant.id;
         const issuedPin: string = prov.data.ownerStaff.temporary_pin;
+
+        // The provisioned owner has a verified email but no password credential
+        // or trusted device yet; the test supplies post-handover credentials.
+        const ownerAuth = await prepareStaffAuthFixture(prisma, prov.data.ownerStaff.id);
+        authByName.set('Wizard Owner', ownerAuth);
+        await enrollStaffDevice(`${BASE}/api/auth/login`, ownerAuth);
 
         const firstLogin = await login(issuedPin, rid, 'Wizard Owner');
         assert('C3: issued PIN authenticates', firstLogin.status === 200);

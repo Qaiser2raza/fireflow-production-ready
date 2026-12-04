@@ -8,10 +8,10 @@
 //  - verify-pin tenant binding from auth context (body tenant is ignored)
 import 'dotenv/config';
 import { ACTIVE } from './helpers/tenantFixtures';
-import crypto from 'crypto';
 import bcrypt from 'bcrypt';
 import { PrismaClient } from '@prisma/client';
 import { io as SocketIO } from 'socket.io-client';
+import { enrollStaffDevice, loginStaffWithPin, prepareStaffAuthFixture } from './helpers/staffAuthFixtures';
 
 const prisma = new PrismaClient();
 const BASE = 'http://localhost:3001';
@@ -42,31 +42,44 @@ async function main() {
     const migrated = await prisma.staff.create({ data: { restaurant_id: rA.id, name: 'Migrated', role: 'CASHIER', pin: '', hashed_pin: await hash('555555'), status: 'active' } });
     const plaintextOnly = await prisma.staff.create({ data: { restaurant_id: rA.id, name: 'PlaintextOnly', role: 'CASHIER', pin: '777777', hashed_pin: null, status: 'active' } });
     const mgrB = await prisma.staff.create({ data: { restaurant_id: rB.id, name: 'MgrB', role: 'MANAGER', pin: '', hashed_pin: await hash('998877'), status: 'active' } });
+    const authByName = new Map<string, Awaited<ReturnType<typeof prepareStaffAuthFixture>>>();
+    for (const staff of [mgrA, cashA, migrated, plaintextOnly, mgrB]) {
+        const auth = await prepareStaffAuthFixture(prisma, staff.id);
+        authByName.set(staff.name, auth);
+        await enrollStaffDevice(`${BASE}/api/auth/login`, auth);
+    }
     await prisma.order_type_defaults.create({ data: { restaurant_id: rA.id, order_type: 'TAKEAWAY' } });
     const csess = await prisma.cashier_sessions.create({ data: { restaurant_id: rA.id, opened_by: mgrA.id, opening_float: 0, status: 'OPEN' } });
     sessionIdHeader = { 'x-session-id': csess.id };
 
-    const login = (pin: string, rid?: string, staffName?: string) =>
-        j('POST', '/api/auth/login', { pin, ...(rid ? { restaurant_id: rid } : {}), ...(staffName ? { staff_name: staffName } : {}) });
+    const login = async (pin: string, rid?: string, staffName?: string) => {
+        const auth = staffName ? authByName.get(staffName) : rid === rB.id ? authByName.get('MgrB') : authByName.get('MgrA');
+        if (!auth) throw new Error(`Missing auth fixture for ${staffName || rid || 'default staff'}`);
+        const result = await loginStaffWithPin(`${BASE}/api/auth/login`, auth, pin);
+        return { status: result.status, data: result.body };
+    };
 
     try {
-        // ========== 1. TENANT-SCOPED PIN AUTH ==========
+        // ========== 1. EMAIL + TRUSTED-DEVICE PIN AUTH ==========
         const okA = await login('654321', rA.id, 'MgrA');
-        assert('Tenant-scoped PIN login succeeds', okA.status === 200 && !!okA.data?.tokens?.access_token, JSON.stringify(okA.data).slice(0, 160));
-        assert('JWT binds tenant A', okA.data?.staff?.restaurant_id === rA.id);
+        assert('Trusted-device PIN login succeeds without a tenant hint', okA.status === 200 && !!okA.data?.tokens?.access_token, `status=${okA.status}, tokenPresent=${Boolean(okA.data?.tokens?.access_token)}`);
+        assert('JWT binds tenant A from the authenticated staff record', okA.data?.staff?.restaurant_id === rA.id);
         const tokA: string = okA.data.tokens.access_token;
 
-        // ========== 2/3. MISSING / UNKNOWN / MISMATCHED TENANT ==========
+        // ========== 2/3. EMAIL IDENTITY / WRONG PIN ==========
         const noTenant = await login('654321');
-        assert('Missing tenant context -> 400 generic', noTenant.status === 400 && noTenant.data.error === 'Invalid credentials', JSON.stringify(noTenant.data));
-        const unknownT = await login('654321', crypto.randomUUID());
-        assert('Unknown tenant -> 401 generic', unknownT.status === 401 && unknownT.data.error === 'Invalid credentials', `${unknownT.status}`);
+        assert('Tenant context is derived from staff email, not a client hint', noTenant.status === 200 && noTenant.data?.staff?.restaurant_id === rA.id, JSON.stringify(noTenant.data).slice(0, 160));
+        const unknownT = await j('POST', '/api/auth/login', {
+            email: 'unknown-staff@fixtures.fireflow.invalid', pin: '654321',
+            device_fingerprint: authByName.get('MgrA')!.deviceFingerprint,
+        });
+        assert('Unknown staff email -> 401 generic', unknownT.status === 401 && unknownT.data.error === 'Invalid credentials', `${unknownT.status}`);
         const mismatch = await login('998877', rA.id); // B's PIN against A's tenant
-        assert("Mismatched tenant (B's PIN @ A) -> 401", mismatch.status === 401 && mismatch.data.error === 'Invalid credentials', `${mismatch.status}`);
+        assert("A's email with B's PIN -> 401", mismatch.status === 401 && mismatch.data.error === 'Invalid credentials', `${mismatch.status}`);
 
         // ========== 4. BCRYPT AFTER PLAINTEXT REMOVAL ==========
         const migLogin = await login('555555', rA.id, 'Migrated');
-        assert('Migrated user (pin="") authenticates via hash', migLogin.status === 200, `${migLogin.status}`);
+        assert('Migrated user (pin="") authenticates via hash on a trusted device', migLogin.status === 200, `${migLogin.status}`);
         const plainOnly = await login('777777', rA.id, 'PlaintextOnly');
         assert('Null-hash staff rejected despite plaintext match', plainOnly.status === 401, `${plainOnly.status}`);
 
@@ -151,6 +164,7 @@ async function main() {
         try {
             const ids = [rA.id, rB.id];
             const orderIds = (await prisma.orders.findMany({ where: { restaurant_id: { in: ids } }, select: { id: true } })).map(o => o.id);
+            await prisma.outbox.deleteMany({ where: { restaurant_id: { in: ids } } });
             await prisma.takeaway_orders.deleteMany({ where: { order_id: { in: orderIds } } });
             await prisma.dine_in_orders.deleteMany({ where: { order_id: { in: orderIds } } });
             await prisma.orders.deleteMany({ where: { restaurant_id: { in: ids } } });

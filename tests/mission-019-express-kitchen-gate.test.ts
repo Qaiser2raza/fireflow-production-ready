@@ -2,6 +2,7 @@ import 'dotenv/config';
 import { ACTIVE } from './helpers/tenantFixtures';
 import { PrismaClient } from '@prisma/client';
 import bcrypt from 'bcrypt';
+import { enrollStaffDevice, loginStaffWithPin, prepareStaffAuthFixture } from './helpers/staffAuthFixtures';
 
 // M019 — Express / kitchen-gate operating mode (EVIDENCE per approved design).
 // Matrix source: co-CTO implementation gate (2026-08-26). Invariants E1-E4
@@ -22,13 +23,12 @@ async function makeStaff(restaurantId: string, name: string, role: string, pin: 
     const staff = await prisma.staff.create({
         data: { restaurant_id: restaurantId, name, role: role as any, pin: '', hashed_pin: await bcrypt.hash(pin, 12), status: 'active' },
     });
-    const res = await fetch(`${BASE}/auth/login`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ pin, restaurant_id: restaurantId, staff_name: name }),
-    });
-    const data: any = await res.json();
-    if (res.status !== 200) throw new Error(`login failed for ${name}`);
-    return { staff, token: data.tokens.access_token };
+    const auth = await prepareStaffAuthFixture(prisma, staff.id);
+    const loginUrl = `${BASE}/auth/login`;
+    await enrollStaffDevice(loginUrl, auth);
+    const login = await loginStaffWithPin(loginUrl, auth, pin);
+    if (login.status !== 200) throw new Error(`PIN login failed for ${name}: ${login.body?.code || login.body?.error || 'unexpected response'}`);
+    return { staff, token: login.body.tokens.access_token };
 }
 
 async function main() {

@@ -50,7 +50,6 @@ async function deleteFixtureTenant(prisma: PrismaClient, restaurantId: string): 
         const staffIds = staffRows.map((row) => row.id);
         const deletions = [
             tx.refresh_tokens.deleteMany({ where: { restaurant_id: tenantId } }),
-            tx.email_deliveries.deleteMany({ where: { restaurant_id: tenantId } }),
             tx.email_verification_tokens.deleteMany({ where: { restaurant_id: tenantId } }),
             tx.order_items.deleteMany({ where: { orders: { restaurant_id: tenantId } } }),
             tx.fire_batches.deleteMany({ where: { orders: { restaurant_id: tenantId } } }),
@@ -125,9 +124,14 @@ async function deleteFixtureTenant(prisma: PrismaClient, restaurantId: string): 
             tx.owner_invites.deleteMany({ where: { restaurant_id: tenantId } }),
             tx.staff.deleteMany({ where: { restaurant_id: tenantId } }),
             tx.restaurant_features.deleteMany({ where: { restaurant_id: tenantId } }),
-            tx.restaurants.delete({ where: { id: tenantId, slug: { not: PROTECTED_SHOWCASE_SLUG } } }),
         ];
         for (const deletion of deletions) await deletion;
+        const tenantDeletion = await tx.restaurants.deleteMany({
+            where: { id: tenantId, slug: { not: PROTECTED_SHOWCASE_SLUG } },
+        });
+        if (tenantDeletion.count !== 1) {
+            throw new Error('Fixture cleanup refused: tenant was protected or missing.');
+        }
     }, { maxWait: 5_000, timeout: 60_000 });
 }
 

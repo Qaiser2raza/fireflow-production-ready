@@ -2,12 +2,14 @@ import 'dotenv/config';
 import { ACTIVE } from './helpers/tenantFixtures';
 import { PrismaClient } from '@prisma/client';
 import bcrypt from 'bcrypt';
+import { enrollStaffDevice, loginStaffWithPin, prepareStaffAuthFixture, type StaffAuthFixture } from './helpers/staffAuthFixtures';
 
 const prisma = new PrismaClient();
 
 let passed = 0;
 let failed = 0;
 const results: Array<{ test: string; expected: string; actual: string; result: string }> = [];
+const authByStaffId = new Map<string, StaffAuthFixture>();
 
 function assert(testName: string, condition: boolean, expected: string, actual: string) {
     if (condition) {
@@ -100,25 +102,28 @@ async function cleanupFixtures(restaurantIdA: string, restaurantIdB: string) {
 }
 
 async function callLogin(pin: string, restaurantId?: string, staffName?: string): Promise<{ status: number; body: any }> {
-    const body: any = { pin };
-    if (restaurantId) body.restaurant_id = restaurantId;
-    if (staffName) body.staff_name = staffName;
-    
-    const res = await fetch('http://localhost:3001/api/auth/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body)
+    const staff = await prisma.staff.findFirst({
+        where: { restaurant_id: restaurantId, ...(staffName ? { name: staffName } : {}) },
+        orderBy: { created_at: 'asc' },
     });
-    
-    let data: any;
-    const contentType = res.headers.get('content-type') || '';
-    if (contentType.includes('application/json')) {
-        data = await res.json();
-    } else {
-        data = { error: await res.text() };
+    if (!staff) throw new Error(`Authentication fixture not found for ${staffName || restaurantId || 'unknown staff'}`);
+    let auth = authByStaffId.get(staff.id);
+    if (!auth) {
+        const original = { failed_login_count: staff.failed_login_count, locked_until: staff.locked_until };
+        // Password enrollment must happen while the account is eligible; restore
+        // deliberate lockout fixture state immediately after trusted-device setup.
+        if (original.locked_until && original.locked_until > new Date()) {
+            await prisma.staff.update({ where: { id: staff.id }, data: { failed_login_count: 0, locked_until: null } });
+        }
+        auth = await prepareStaffAuthFixture(prisma, staff.id);
+        authByStaffId.set(staff.id, auth);
+        await enrollStaffDevice('http://localhost:3001/api/auth/login', auth);
+        if (original.locked_until && original.locked_until > new Date()) {
+            await prisma.staff.update({ where: { id: staff.id }, data: original });
+        }
     }
-    
-    return { status: res.status, body: data };
+    const result = await loginStaffWithPin('http://localhost:3001/api/auth/login', auth, pin);
+    return { status: result.status, body: result.body };
 }
 
 async function runTests() {
@@ -149,8 +154,8 @@ async function runTests() {
         // ==========================================
         console.log('\n[Test 2] Four-digit PIN rejected');
         try {
-            const { status } = await callLogin('1234', restaurantIdA);
-            assert('Four-digit PIN returns 400', status === 400, '400', `${status}`);
+            const { status, body } = await callLogin('1234', restaurantIdB, 'Cashier B');
+            assert('Four-digit PIN returns generic 401', status === 401 && body.error === 'Invalid credentials', '401 Invalid credentials', `${status} ${body.error}`);
         } catch (e: any) {
             console.log('  FAIL: Exception:', e.message);
             failed++;
@@ -162,8 +167,8 @@ async function runTests() {
         // ==========================================
         console.log('\n[Test 3] Five-digit PIN rejected');
         try {
-            const { status } = await callLogin('12345', restaurantIdA);
-            assert('Five-digit PIN returns 400', status === 400, '400', `${status}`);
+            const { status, body } = await callLogin('12345', restaurantIdB, 'Cashier B');
+            assert('Five-digit PIN returns generic 401', status === 401 && body.error === 'Invalid credentials', '401 Invalid credentials', `${status} ${body.error}`);
         } catch (e: any) {
             console.log('  FAIL: Exception:', e.message);
             failed++;
@@ -202,9 +207,13 @@ async function runTests() {
                 }
             });
 
-            for (let i = 0; i < 5; i++) {
-                await callLogin('111111', restaurantIdA, 'Lockout Test');
-            }
+            const lockoutAuth = await prepareStaffAuthFixture(prisma, freshStaff.id);
+            authByStaffId.set(freshStaff.id, lockoutAuth);
+            await enrollStaffDevice('http://localhost:3001/api/auth/login', lockoutAuth);
+            // Seed four prior failed attempts after password login resets the
+            // counter, then exercise the fifth within the request rate limit.
+            await prisma.staff.update({ where: { id: freshStaff.id }, data: { failed_login_count: 4 } });
+            await callLogin('111111', restaurantIdA, 'Lockout Test');
 
             const lockedStaff = await prisma.staff.findUnique({
                 where: { id: freshStaff.id },
@@ -239,8 +248,21 @@ async function runTests() {
                 }
             });
 
-            const { status } = await callLogin('222222', restaurantIdA, 'Lockout Enforce Test');
-            assert('Locked account returns 401', status === 401, '401', `${status}`);
+            const { status, body } = await callLogin('222222', restaurantIdA, 'Lockout Enforce Test');
+            assert('Locked account returns generic 401', status === 401 && body.error === 'Invalid credentials', '401 Invalid credentials', `${status} ${body.error}`);
+            const lockedAfterAttempt = await prisma.staff.findUnique({
+                where: { id: lockoutStaff.id },
+                select: { failed_login_count: true, locked_until: true },
+            });
+            assert('Locked account counter and timestamp remain unchanged',
+                lockedAfterAttempt?.failed_login_count === 5 && lockedAfterAttempt.locked_until?.getTime() === lockoutStaff.locked_until?.getTime(),
+                '5 and original lock timestamp',
+                `${lockedAfterAttempt?.failed_login_count} and ${lockedAfterAttempt?.locked_until?.toISOString()}`);
+            const lockAudit = await prisma.audit_logs.findFirst({
+                where: { staff_id: lockoutStaff.id, action_type: 'STAFF_LOGIN_FAILED' },
+                orderBy: { created_at: 'desc' },
+            });
+            assert('Locked attempt is internally audited', (lockAudit?.details as any)?.reason === 'account_locked', 'account_locked', String((lockAudit?.details as any)?.reason));
 
             await prisma.staff.delete({ where: { id: lockoutStaff.id } });
         } catch (e: any) {
@@ -266,7 +288,7 @@ async function runTests() {
                 }
             });
 
-            const { status, body } = await callLogin('333333', restaurantIdA);
+            const { status, body } = await callLogin('333333', restaurantIdA, 'Lockout Expiry Test');
             assert('Expired lockout allows login', status === 200, '200', `${status}`);
             assert('Login returns tokens after lockout expiry', !!body.tokens?.access_token, 'present', body.tokens?.access_token ? 'present' : 'missing');
 
@@ -294,7 +316,7 @@ async function runTests() {
                 }
             });
 
-            await callLogin('444444', restaurantIdA);
+            await callLogin('444444', restaurantIdA, 'Counter Reset Test');
 
             const updated = await prisma.staff.findUnique({
                 where: { id: counterStaff.id },
@@ -378,11 +400,33 @@ async function runTests() {
             const responses: any[] = [];
             
             // Non-existent PIN
-            const r1 = await callLogin('000000', restaurantIdA);
+            const knownAuth = authByStaffId.get(staffA.id);
+            if (!knownAuth) throw new Error('Missing enrolled auth fixture for staff A');
+            const unknownEmailResponse = await fetch('http://localhost:3001/api/auth/login', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    email: `missing-${Date.now()}@fixtures.fireflow.invalid`,
+                    pin: '000000',
+                    device_fingerprint: knownAuth.deviceFingerprint,
+                }),
+            });
+            const r1 = { status: unknownEmailResponse.status, body: await unknownEmailResponse.json() as any };
             responses.push({ case: 'non-existent', status: r1.status, error: r1.body.error });
             
             // Existing staff, wrong PIN
-            const r2 = await callLogin('999999', restaurantIdA);
+            await prisma.staff.create({
+                data: {
+                    restaurant_id: restaurantIdA,
+                    name: 'Enumeration Wrong PIN',
+                    role: 'CASHIER',
+                    pin: '888888',
+                    hashed_pin: await bcrypt.hash('888888', 12),
+                    failed_login_count: 0,
+                    locked_until: null
+                }
+            });
+            const r2 = await callLogin('999999', restaurantIdA, 'Enumeration Wrong PIN');
             responses.push({ case: 'wrong-pin', status: r2.status, error: r2.body.error });
             
             // Locked staff
@@ -397,8 +441,33 @@ async function runTests() {
                     locked_until: new Date(Date.now() + 30 * 60 * 1000)
                 }
             });
-            const r3 = await callLogin('666666', restaurantIdA);
+            const r3 = await callLogin('666666', restaurantIdA, 'Enumeration Test');
             responses.push({ case: 'locked', status: r3.status, error: r3.body.error });
+
+            const staffABeforeUntrusted = await prisma.staff.findUnique({
+                where: { id: staffA.id },
+                select: { failed_login_count: true },
+            });
+            const untrustedResponse = await fetch('http://localhost:3001/api/auth/login', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    email: knownAuth.email,
+                    pin: '123456',
+                    device_fingerprint: 'a'.repeat(64),
+                }),
+            });
+            const r4 = { status: untrustedResponse.status, body: await untrustedResponse.json() as any };
+            responses.push({ case: 'untrusted device', status: r4.status, error: r4.body.error });
+            const staffAAfterUntrusted = await prisma.staff.findUnique({
+                where: { id: staffA.id },
+                select: { failed_login_count: true },
+            });
+            assert('Untrusted device cannot authenticate or change failure count',
+                r4.status === 401 && r4.body.error === 'Invalid credentials'
+                    && !r4.body.tokens && staffAAfterUntrusted?.failed_login_count === staffABeforeUntrusted?.failed_login_count,
+                'generic 401, no tokens, unchanged counter',
+                `${r4.status} ${r4.body.error}; ${staffABeforeUntrusted?.failed_login_count} -> ${staffAAfterUntrusted?.failed_login_count}`);
 
             const allSame = responses.every(r => r.status === 401 && r.error === 'Invalid credentials');
             assert('All failure cases return identical response', allSame, 'true', allSame ? 'true' : 'false');
@@ -419,7 +488,10 @@ async function runTests() {
     // REPORT
     // ==========================================
     console.log('\n=== PHASE 1: PIN AUTHENTICATION HARDENING REPORT ===');
-    console.log('Database: fireflow_local');
+    const databaseName = process.env.DATABASE_URL
+        ? new URL(process.env.DATABASE_URL).pathname.replace(/^\//, '')
+        : '(unresolved)';
+    console.log(`Database: ${databaseName}`);
     console.log('');
     console.log('Results:');
     results.forEach(r => {

@@ -3,6 +3,7 @@ import { ACTIVE } from './helpers/tenantFixtures';
 import { PrismaClient } from '@prisma/client';
 import bcrypt from 'bcrypt';
 import { isProofUniquenessConflict } from '../src/api/services/payment/SettlementGuards.js';
+import { enrollStaffDevice, loginStaffWithPin, prepareStaffAuthFixture } from './helpers/staffAuthFixtures';
 
 // M017 A1 — payment-proof submission verification (EVIDENCE, NOT AUTHORITY).
 // Proves per plans/a1-payment-proof-spec.md §4:
@@ -59,21 +60,19 @@ async function makeTenant(name: string, ts: number) {
             status: 'active',
         },
     });
+    const auth = await prepareStaffAuthFixture(prisma, staff.id);
     const session = await prisma.cashier_sessions.create({
         data: { restaurant_id: restaurant.id, opened_by: staff.id, status: 'OPEN', opening_float: 0 },
     });
     // Authenticate through the real login flow (same pattern as phase2-wizard):
     // guarantees a token the RUNNING server accepts, whatever its key/version.
-    const loginRes = await fetch(`${BASE}/auth/login`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ pin, restaurant_id: restaurant.id, staff_name: staffName }),
-    });
-    const loginData: any = await loginRes.json();
-    if (loginRes.status !== 200 || !loginData?.tokens?.access_token) {
-        throw new Error(`fixture login failed (${loginRes.status}): ${JSON.stringify(loginData).slice(0, 120)}`);
+    const loginUrl = `${BASE}/auth/login`;
+    await enrollStaffDevice(loginUrl, auth);
+    const loginResult = await loginStaffWithPin(loginUrl, auth, pin);
+    if (loginResult.status !== 200 || !loginResult.body?.tokens?.access_token) {
+        throw new Error(`fixture PIN login failed (${loginResult.status}): ${loginResult.body?.code || loginResult.body?.error || 'unexpected response'}`);
     }
-    const token = loginData.tokens.access_token;
+    const token = loginResult.body.tokens.access_token;
     return { restaurant, staff, session, token };
 }
 

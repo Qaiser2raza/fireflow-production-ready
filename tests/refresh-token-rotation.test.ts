@@ -5,6 +5,7 @@ import bcrypt from 'bcrypt';
 import { restaurantProvisioningService } from '../src/api/services/onboarding/RestaurantProvisioningService';
 import { JwtService } from '../src/api/services/auth/JwtService';
 import { refreshTokenService } from '../src/api/services/auth/RefreshTokenService';
+import { enrollStaffDevice, loginStaffWithPin, prepareStaffAuthFixture, type StaffAuthFixture } from './helpers/staffAuthFixtures';
 
 const prisma = new PrismaClient();
 const jwtService = new JwtService();
@@ -112,7 +113,7 @@ async function neutralizePhase2Restrictions(restaurantId: string, ownerStaffId: 
 
 async function createTestStaff(restaurantId: string, name: string, role: string, pin: string, status: string = 'active'): Promise<any> {
     const pinHash = await bcrypt.hash(pin, 12);
-    return prisma.staff.create({
+    const staff = await prisma.staff.create({
         data: {
             restaurant_id: restaurantId,
             name,
@@ -122,16 +123,17 @@ async function createTestStaff(restaurantId: string, name: string, role: string,
             status,
         },
     });
+    if (status === 'active') {
+        const auth = await prepareStaffAuthFixture(prisma, staff.id);
+        await enrollStaffDevice('http://localhost:3001/api/auth/login', auth);
+        return { ...staff, auth };
+    }
+    return { ...staff, auth: null };
 }
 
-async function loginStaff(pin: string, restaurantId: string): Promise<{ status: number; body: any }> {
-    const res = await fetch('http://localhost:3001/api/auth/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ pin, restaurant_id: restaurantId })
-    });
-    const data = await res.json();
-    return { status: res.status, body: data };
+async function loginStaff(pin: string, auth: StaffAuthFixture): Promise<{ status: number; body: any }> {
+    const result = await loginStaffWithPin('http://localhost:3001/api/auth/login', auth, pin);
+    return { status: result.status, body: result.body };
 }
 
 async function refreshStaff(refreshToken: string): Promise<{ status: number; body: any }> {
@@ -190,7 +192,7 @@ async function runTests() {
     let test1RefreshToken: string | undefined;
     try {
         const staff = await createTestStaff(restaurantId, 'Login Staff 1', 'MANAGER', '111111');
-        const loginResult = await loginStaff('111111', restaurantId);
+        const loginResult = await loginStaff('111111', staff.auth);
         assert('Login returns 200', loginResult.status === 200, '200', `${loginResult.status}`);
         assert('Response contains access_token', !!loginResult.body.tokens?.access_token, 'present', loginResult.body.tokens?.access_token ? 'present' : 'missing');
         assert('Response contains refresh_token', !!loginResult.body.tokens?.refresh_token, 'present', loginResult.body.tokens?.refresh_token ? 'present' : 'missing');
@@ -207,7 +209,7 @@ async function runTests() {
     console.log('\n[Test 2] Successful refresh token rotation');
     try {
         const staff = await createTestStaff(restaurantId, 'Login Staff 2', 'MANAGER', '222222');
-        const loginResult = await loginStaff('222222', restaurantId);
+        const loginResult = await loginStaff('222222', staff.auth);
         const refreshToken = loginResult.body.tokens?.refresh_token;
         assert('Login returns 200', loginResult.status === 200, '200', `${loginResult.status}`);
         assert('Response contains refresh_token', !!refreshToken, 'present', refreshToken ? 'present' : 'missing');
@@ -228,7 +230,7 @@ async function runTests() {
     console.log('\n[Test 3] Reuse of revoked refresh token');
     try {
         const staff = await createTestStaff(restaurantId, 'Login Staff 3', 'MANAGER', '333333');
-        const loginResult = await loginStaff('333333', restaurantId);
+        const loginResult = await loginStaff('333333', staff.auth);
         const refreshToken1 = loginResult.body.tokens?.refresh_token;
 
         const refresh1 = await refreshStaff(refreshToken1);
@@ -259,7 +261,7 @@ async function runTests() {
     console.log('\n[Test 4] Expired refresh token rejected');
     try {
         const staff = await createTestStaff(restaurantId, 'Login Staff 4', 'MANAGER', '444444');
-        const loginResult = await loginStaff('444444', restaurantId);
+        const loginResult = await loginStaff('444444', staff.auth);
         const refreshToken = loginResult.body.tokens?.refresh_token;
 
         // Manually expire the token in DB
@@ -303,7 +305,7 @@ async function runTests() {
     console.log('\n[Test 6] Logout revokes refresh token');
     try {
         const staff = await createTestStaff(restaurantId, 'Login Staff 6', 'MANAGER', '666666');
-        const loginResult = await loginStaff('666666', restaurantId);
+        const loginResult = await loginStaff('666666', staff.auth);
         const refreshToken = loginResult.body.tokens?.refresh_token;
 
         const logoutResult = await logoutStaff(staff.id, restaurantId, refreshToken);
@@ -323,7 +325,7 @@ async function runTests() {
     console.log('\n[Test 7] Concurrent refresh requests');
     try {
         const staff = await createTestStaff(restaurantId, 'Login Staff 7', 'MANAGER', '777777');
-        const loginResult = await loginStaff('777777', restaurantId);
+        const loginResult = await loginStaff('777777', staff.auth);
         const refreshToken = loginResult.body.tokens?.refresh_token;
 
         // Send two concurrent refresh requests with the same token

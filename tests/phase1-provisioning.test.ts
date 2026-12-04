@@ -13,6 +13,7 @@ import 'dotenv/config';
 import { ACTIVE, TRIAL } from './helpers/tenantFixtures';
 import bcrypt from 'bcrypt';
 import { PrismaClient } from '@prisma/client';
+import { enrollStaffDevice, loginStaffWithPin, prepareStaffAuthFixture } from './helpers/staffAuthFixtures';
 
 const prisma = new PrismaClient();
 const BASE = 'http://localhost:3001';
@@ -39,8 +40,19 @@ async function main() {
     const sa = await prisma.staff.create({ data: { restaurant_id: rVault.id, name: 'SuperA', role: 'SUPER_ADMIN', pin: '', hashed_pin: await bcrypt.hash('121212', 10), status: 'active' } });
     const mgr = await prisma.staff.create({ data: { restaurant_id: rMgrT.id, name: 'PlainMgr', role: 'MANAGER', pin: '', hashed_pin: await bcrypt.hash('333444', 10), status: 'active' } });
 
-    const login = async (pin: string, rid: string, name: string) =>
-        (await j('POST', '/api/auth/login', { pin, restaurant_id: rid, staff_name: name })).data?.tokens?.access_token as string;
+    const authByName = new Map<string, Awaited<ReturnType<typeof prepareStaffAuthFixture>>>();
+    for (const staff of [sa, mgr]) {
+        const auth = await prepareStaffAuthFixture(prisma, staff.id);
+        authByName.set(staff.name, auth);
+        await enrollStaffDevice(`${BASE}/api/auth/login`, auth);
+    }
+    const login = async (pin: string, _rid: string, name: string) => {
+        const auth = authByName.get(name);
+        if (!auth) throw new Error(`Missing auth fixture for ${name}`);
+        const result = await loginStaffWithPin(`${BASE}/api/auth/login`, auth, pin);
+        if (result.status !== 200) throw new Error(`Trusted PIN fixture login failed (${result.status}): ${result.body?.code || result.body?.error || 'unexpected response'}`);
+        return result.body.tokens.access_token as string;
+    };
     const superTok = await login('121212', rVault.id, 'SuperA');
     const mgrTok = await login('333444', rMgrT.id, 'PlainMgr');
 
@@ -93,8 +105,12 @@ async function main() {
         assert('Provisioning audit written once without PIN material',
             audits.length === 1 && !JSON.stringify(audits[0].details).includes(tempPin) && !JSON.stringify(audits[0].details).includes('hashed_pin'));
 
-        // Issued PIN authenticates via the real login path (bcrypt compare)
-        const relogin = await j('POST', '/api/auth/login', { pin: tempPin, restaurant_id: rid, staff_name: 'Cafe Owner' });
+        // Simulate the eligible password-authenticated owner device before PIN fast auth.
+        // Provisioning intentionally creates a temporary-PIN-only staff row, so this
+        // fixture supplies the post-handover email/password prerequisites.
+        const ownerAuth = await prepareStaffAuthFixture(prisma, dbStaff!.id);
+        await enrollStaffDevice(`${BASE}/api/auth/login`, ownerAuth);
+        const relogin = await loginStaffWithPin(`${BASE}/api/auth/login`, ownerAuth, tempPin);
         assert('Issued PIN authenticates through bcrypt path', relogin.status === 200, String(relogin.status));
 
         // ========== 3. ROLLBACK ON MID-TX FAILURE ==========
