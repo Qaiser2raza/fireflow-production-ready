@@ -757,6 +757,7 @@ export class OrderWorkflowService {
         id: true,
         status: true,
         hashed_pin: true,
+        pin_expires_at: true,
         failed_login_count: true,
         locked_until: true,
       },
@@ -791,6 +792,11 @@ export class OrderWorkflowService {
       });
 
       throw invalid(401, 'INVALID_APPROVAL_PIN', 'Invalid manager PIN');
+    }
+
+    if (manager.pin_expires_at && manager.pin_expires_at <= now) {
+      await this.auditPinFailure(managerId, restaurantId, 'pin_expired');
+      throw invalid(403, 'PIN_EXPIRED', 'Your approval PIN has expired. Request or set a new PIN before approving.');
     }
 
     // Successful re-auth clears the counter, exactly like a normal PIN login.

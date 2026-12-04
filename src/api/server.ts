@@ -9,7 +9,8 @@ import rateLimit from 'express-rate-limit';
 import bcrypt from 'bcrypt';
 import crypto from 'crypto';
 import { logger, LogLevel, requestLoggerMiddleware } from '../shared/lib/logger';
-import { config, isCloudEnabled } from '../config/env';
+import { config, isCloudEnabled, isCloudDeploymentMode, isPublicSignupEnabled } from '../config/env';
+import { getTenantAccess, TENANT_ACCESS_BLOCKED_CODE } from './services/tenant/getTenantAccess';
 import { initializeSentry, setupGlobalErrorHandlers } from '../monitoring/errorTracking';
 import HealthMonitor from '../monitoring/HealthMonitor';
 
@@ -66,6 +67,7 @@ import { FiscalHttpConnector } from './services/fiscal/connectors/FiscalHttpConn
 import { HmacAuth } from './services/fiscal/HmacAuth';
 import { FiscalDeliveryService } from './services/fiscal/FiscalDeliveryService';
 import fiscalConnectorRoutes from './routes/fiscalConnectorRoutes';
+import terminalRoutes from './routes/terminalRoutes';
 
 
 const accounting = new AccountingService();
@@ -319,7 +321,9 @@ app.get('/api/health', async (_req, res) => {
             timestamp: health.timestamp,
             uptime: health.uptime,
             checks: health.checks,
-            cloud_enabled: isCloudEnabled()
+            cloud_enabled: isCloudEnabled(),
+            public_signup_enabled: isPublicSignupEnabled(),
+            deployment_mode: isCloudDeploymentMode() ? 'cloud' : 'local',
         });
     } catch (err) {
         logger.log({
@@ -420,7 +424,32 @@ app.get('/api/licensing/status', async (req, res) => {
         // Mission 016B release controls: mirror verifyLicensingMiddleware's test
         // exemption � this endpoint cannot bind tenants in multi-tenant dev DBs.
         if (process.env.NODE_ENV === 'test') {
-            return res.json({ status: 'active', testModeSkip: true });
+            return res.json({ status: 'active', testModeSkip: true, cloudMode: isCloudDeploymentMode() });
+        }
+
+        if (isCloudDeploymentMode()) {
+            let scopedRestaurantId = (req as any).restaurantId as string | undefined;
+            if (!scopedRestaurantId && typeof req.headers.authorization === 'string' && req.headers.authorization.startsWith('Bearer ')) {
+                const decoded = jwtService.verifyToken(req.headers.authorization.slice(7).trim());
+                if (decoded.valid && decoded.payload?.restaurantId) {
+                    scopedRestaurantId = decoded.payload.restaurantId;
+                }
+            }
+            if (!scopedRestaurantId || scopedRestaurantId === 'SYSTEM') {
+                return res.json({ status: 'active', cloudMode: true });
+            }
+            try {
+                const access = await getTenantAccess(prisma, scopedRestaurantId);
+                return res.json({
+                    status: access.mode === 'BLOCKED' ? 'expired' : 'active',
+                    cloudMode: true,
+                    daysRemaining: access.daysLeft ?? 0,
+                    effectiveStatus: access.effectiveStatus,
+                    mode: access.mode,
+                });
+            } catch {
+                return res.json({ status: 'active', cloudMode: true });
+            }
         }
 
         let activeRestaurant: { id: string; name: string; subscription_plan: string; subscription_status: string } | null = null;
@@ -592,6 +621,13 @@ const verifyPinLimiter = rateLimit({
  * }
  */
 // M035 Phase 2: Delegated to AuthController (supports Email+Password primary mode and PIN fast-auth)
+app.get('/api/auth/config', (_req, res) => {
+    res.json({
+        publicSignupEnabled: isPublicSignupEnabled(),
+        deploymentMode: isCloudDeploymentMode() ? 'cloud' : 'local',
+    });
+});
+
 app.post('/api/auth/login', loginLimiter, authController.login.bind(authController));
 // Cloud-identity second step for accounts with more than one restaurant.
 app.post('/api/auth/select-restaurant', loginLimiter, authController.selectRestaurant.bind(authController));
@@ -603,6 +639,7 @@ app.post('/api/auth/password-reset/request', authController.requestPasswordReset
 app.post('/api/auth/password-reset/complete', authController.resetPassword.bind(authController));
 app.get('/api/auth/staff/:staffId/devices', authMiddleware, authController.listDevices.bind(authController));
 app.delete('/api/auth/staff/:staffId/devices/:deviceId', authMiddleware, authController.revokeDevice.bind(authController));
+app.use('/api/terminals', terminalRoutes);
 
 // --- PUBLIC SELF-SERVICE ONBOARDING (M034-D) ---
 
@@ -659,6 +696,12 @@ app.get('/api/auth/verify-email', verifyEmailLinkLimiter, authController.verifyE
 
 app.post('/api/onboarding/start', signupLimiter, async (req, res) => {
     try {
+        if (!isPublicSignupEnabled()) {
+            return res.status(403).json({
+                error: 'Public self-service signup is disabled. Contact FireFlow support to create a workspace.',
+                code: 'SIGNUP_DISABLED',
+            });
+        }
         const { name, slug, phone, address, city, owner_name, owner_email, owner_phone, password } = req.body;
 
         if (!name) return res.status(400).json({ error: 'Restaurant name is required' });
@@ -755,6 +798,12 @@ app.post('/api/onboarding/start', signupLimiter, async (req, res) => {
  */
 app.post('/api/onboarding/verify-setup-token', async (req, res) => {
     try {
+        if (!isPublicSignupEnabled()) {
+            return res.status(403).json({
+                error: 'Public self-service signup is disabled. Contact FireFlow support to create a workspace.',
+                code: 'SIGNUP_DISABLED',
+            });
+        }
         const { setup_token } = req.body;
 
         if (!setup_token) {
@@ -1361,6 +1410,7 @@ app.post('/api/auth/verify-pin', verifyPinLimiter, authMiddleware, async (req, r
                 role: true,
                 restaurant_id: true,
                 hashed_pin: true,
+                pin_expires_at: true,
                 failed_login_count: true,
                 locked_until: true
             }
@@ -1458,6 +1508,28 @@ app.post('/api/auth/verify-pin', verifyPinLimiter, authMiddleware, async (req, r
             }
 
             return res.status(401).json({ error: 'Invalid credentials' });
+        }
+
+        if (staff.pin_expires_at && staff.pin_expires_at <= now) {
+            await prisma.audit_logs.create({
+                data: {
+                    restaurant_id: restaurantId,
+                    staff_id: staff.id,
+                    action_type: 'STAFF_LOGIN_FAILED',
+                    entity_type: 'STAFF',
+                    entity_id: staff.id,
+                    details: {
+                        reason: 'pin_expired',
+                        context: 'verify-pin',
+                        ip_address: ipAddress
+                    }
+                }
+            });
+            return res.status(403).json({
+                error: 'PIN_EXPIRED',
+                code: 'PIN_EXPIRED',
+                message: 'This PIN has expired and cannot be used. Request a new PIN from FireFlow support.'
+            });
         }
 
         if (requiredRole && staff.role !== requiredRole && staff.role !== 'SUPER_ADMIN') {
@@ -3042,6 +3114,25 @@ async function verifyLicensingMiddleware(req: express.Request, res: express.Resp
 
         if (process.env.NODE_ENV === 'test') {
             return next(); // Skip licensing checks in test environment
+        }
+
+        // Cloud deployment mode bypasses local hardware-bound license.lic files
+        // and relies solely on PostgreSQL `restaurants` subscription/trial state.
+        if (isCloudDeploymentMode()) {
+            const access = await getTenantAccess(prisma, restaurantId);
+            if (access.mode === 'BLOCKED') {
+                return res.status(403).json({
+                    error: 'This restaurant account is blocked. Please contact support.',
+                    code: TENANT_ACCESS_BLOCKED_CODE,
+                });
+            }
+            if (access.mode === 'READ_ONLY' && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method.toUpperCase())) {
+                return res.status(403).json({
+                    error: 'Subscription expired — workspace is read-only until renewed.',
+                    code: 'TENANT_READ_ONLY',
+                });
+            }
+            return next();
         }
 
         const verification = await LicenseService.evaluateLocalLicenseStatus(restaurantId);

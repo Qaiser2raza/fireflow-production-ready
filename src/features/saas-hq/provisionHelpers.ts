@@ -58,11 +58,14 @@ export function isValidSlugFormat(slug: string): boolean {
   return /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug);
 }
 
+export const OWNER_PASSWORD_MIN_LENGTH = 10;
+
 export interface ProvisionFormInput {
   name: string;
   slug?: string;
   ownerName: string;
   ownerEmail: string;
+  ownerPassword?: string;
 }
 
 export function validateProvisionForm(input: ProvisionFormInput): string | null {
@@ -72,6 +75,14 @@ export function validateProvisionForm(input: ProvisionFormInput): string | null 
   if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return 'A valid owner email is required';
   if (input.slug && input.slug.trim() && !isValidSlugFormat(input.slug.trim())) {
     return 'Slug must be lowercase letters/digits separated by single hyphens';
+  }
+  if (input.ownerPassword !== undefined && input.ownerPassword.length > 0) {
+    if (input.ownerPassword.length < OWNER_PASSWORD_MIN_LENGTH) {
+      return `Owner password must be at least ${OWNER_PASSWORD_MIN_LENGTH} characters`;
+    }
+    if (input.ownerPassword.trim().toLowerCase() === email.toLowerCase()) {
+      return 'Owner password must not be the same as the owner email';
+    }
   }
   return null;
 }

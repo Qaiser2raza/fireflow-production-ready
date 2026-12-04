@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { Staff, Order, OrderStatus, Table, Section, MenuItem, MenuCategory, Notification, OrderItem, OrderType, TableStatus, PaymentBreakdown, Customer, Vendor, Station } from '../shared/types';
-import { Layout, Grid, LogOut, Settings, Users, Coffee, Bike, ShoppingBag, CreditCard, Utensils, Shield, RefreshCw, Clock, Bell, Moon, Sun, Boxes } from 'lucide-react';
+import { Layout, Grid, LogOut, Settings, Users, Coffee, Bike, ShoppingBag, CreditCard, Utensils, Shield, RefreshCw, Clock, Bell, Moon, Sun, Boxes, UserCheck } from 'lucide-react';
 import { useIsMobile } from './hooks/useIsMobile';
 
 declare global {
@@ -15,6 +15,7 @@ declare global {
 // --- COMPONENT IMPORTS ---
 import { useLocation, useNavigate } from 'react-router-dom';
 import { LoginView } from '../auth/views/LoginView';
+import { StaffPinSwitcherModal } from '../auth/components/StaffPinSwitcherModal';
 import { SessionExpiredView } from '../auth/views/SessionExpiredView';
 import { POSView } from '../operations/pos/POSView';
 import { POSViewMobile } from '../operations/pos/POSViewMobile';
@@ -58,6 +59,13 @@ import {
   storeAccessToken,
 } from '../shared/lib/ownerSession';
 
+import {
+  clearTerminalTrustState,
+  isTerminalTrusted,
+  setTerminalTrustState,
+  syncTerminalTrust,
+  TERMINAL_TRUST_CHANGED_EVENT,
+} from '../shared/lib/deviceFingerprint';
 // --- 1. CONTEXT DEFINITION ---
 import { AppContext, useAppContext } from './contexts/AppContext';
 import { CashSessionModal } from '../operations/pos/components/CashSessionModal';
@@ -319,6 +327,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     // Phase 2b: forced-setup sessions go to the wizard instead of the app.
     // SUPER_ADMIN (HQ) accounts are never provisioned through this flow and
     // bypass the server gate; they keep their normal path.
+    if (restaurant?.id) {
+      if (data.device && typeof data.device.trusted === 'boolean') {
+        setTerminalTrustState(restaurant.id, data.device.trusted);
+      }
+      void syncTerminalTrust(restaurant.id);
+    }
+
     const pinChangeRequired = user?.must_change_pin === true;
     const setupIncomplete = data.restaurant?.onboarding_status === 'SETUP_INCOMPLETE';
     setCurrentUser(user);
@@ -405,6 +420,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setOrders([]);
       setActiveView('DASHBOARD');
       localStorage.removeItem('saved_pin');
+      clearTerminalTrustState();
     }
   };
 
@@ -770,7 +786,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       optimisticItemStatus, setOptimisticItemStatus,
       socket: socketIO,
       setActiveView, setOrderToEdit, addNotification, removeNotification,
-      login, logout, fetchInitialData: debouncedFetchInitialData,
+      login, logout, completeLogin, fetchInitialData: debouncedFetchInitialData,
       calculateOrderTotal, seatGuests,
       operationsConfig,
       activeSession,
@@ -1051,15 +1067,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
 // --- 3. THE UI CONTENT WRAPPER ---
 const AppContent = () => {
-  const { currentUser, activeView, setActiveView, login, logout, notifications, fetchInitialData, loading, orders, tables, activeSession, setupRequired, clearSetupRequired, onboardingState, setOnboardingState, sessionBootstrapping } = useAppContext();
+  const { currentUser, activeView, setActiveView, login, logout, completeLogin, notifications, fetchInitialData, loading, orders, tables, activeSession, setupRequired, clearSetupRequired, onboardingState, setOnboardingState, sessionBootstrapping } = useAppContext();
   const navigate = useNavigate();
   const { pathname } = useLocation();
-  // Public pre-auth routes. '/' is onboarding, '/login' is owner sign-in.
+  // Public pre-auth routes. '/' is onboarding when enabled, '/login' is owner sign-in.
   const publicRoute = (pathname || '/').replace(/\/+$/, '') || '/';
   const isMobile = useIsMobile();
   const [sidebarExpanded, setSidebarExpanded] = useState(true);
   const [showSessionModal, setShowSessionModal] = useState(false);
-  const [showDevicePairing, setShowDevicePairing] = useState(false);
+  const [showPinSwitcher, setShowPinSwitcher] = useState(false);
+  const [terminalTrusted, setTerminalTrusted] = useState<boolean>(() => isTerminalTrusted());
+  const [publicSignupEnabled, setPublicSignupEnabled] = useState(false);
   const [showNotifications, setShowNotifications] = useState(false);
   const [currentTime, setCurrentTime] = useState(new Date());
   const [showCommandPalette, setShowCommandPalette] = useState(false);
@@ -1072,10 +1090,28 @@ const AppContent = () => {
     const handleSessionExpired = () => {
       setSessionExpired(true);
     };
+    const handleTrustChange = () => {
+      setTerminalTrusted(isTerminalTrusted(currentUser?.restaurant_id));
+    };
 
     window.addEventListener('session:expired', handleSessionExpired);
-    return () => window.removeEventListener('session:expired', handleSessionExpired);
-  }, []);
+    window.addEventListener(TERMINAL_TRUST_CHANGED_EVENT, handleTrustChange);
+    handleTrustChange();
+
+    fetch('/api/auth/config')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (data && typeof data.publicSignupEnabled === 'boolean') {
+          setPublicSignupEnabled(data.publicSignupEnabled);
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      window.removeEventListener('session:expired', handleSessionExpired);
+      window.removeEventListener(TERMINAL_TRUST_CHANGED_EVENT, handleTrustChange);
+    };
+  }, [currentUser?.restaurant_id]);
 
   // Live clock update
   useEffect(() => {
@@ -1098,22 +1134,6 @@ const AppContent = () => {
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, []);
-
-  if (showDevicePairing) {
-    const DevicePairingVerificationView = React.lazy(() => import('../auth/views/DevicePairingVerificationView'));
-    return (
-      <React.Suspense fallback={<div>Loading...</div>}>
-        <DevicePairingVerificationView
-          onPairingSuccess={() => {
-            setShowDevicePairing(false);
-            // Reload to pick up auth token and proceed to login
-            window.location.reload();
-          }}
-          onCancel={() => setShowDevicePairing(false)}
-        />
-      </React.Suspense>
-    );
-  }
 
   if (sessionExpired) {
     return (
@@ -1152,20 +1172,17 @@ const AppContent = () => {
       );
     }
 
-    // #/login — owner sign-in for a returning owner on a fresh browser. Owner
-    // login resolves the tenant from users + memberships, so no stored tenant is
-    // required; a 2+ membership account still gets the restaurant picker.
-    if (publicRoute === '/login') {
+    if (publicRoute === '/login' || !publicSignupEnabled) {
       return (
         <LoginView
           onLogin={login}
-          onCreateNew={() => navigate('/')}
+          onCreateNew={publicSignupEnabled ? () => navigate('/') : undefined}
         />
       );
     }
 
     if (!existingRestaurantId) {
-      // No tenant context — show self-service onboarding landing page
+      // Public signup explicitly enabled and no tenant context — show self-service landing page
       return (
           <RestaurantLanding
               onSignIn={() => navigate('/login')}
@@ -1180,8 +1197,7 @@ const AppContent = () => {
           />
       );
     }
-    // Has a tenant context but no user — show PIN login
-    return <LoginView onLogin={login} />;
+    return <LoginView onLogin={login} onCreateNew={publicSignupEnabled ? () => navigate('/') : undefined} />;
   }
 
   // Phase 2: first-login wizard replaces the entire shell until the server
@@ -1441,6 +1457,22 @@ let menuItems: any[] = [];
 
               <div className="w-px h-6 bg-slate-800 mx-1"></div>
 
+              {currentUser?.role !== 'SUPER_ADMIN' && (
+                <button
+                  onClick={() => terminalTrusted && setShowPinSwitcher(true)}
+                  disabled={!terminalTrusted}
+                  className={`flex items-center gap-2 px-3 py-1.5 rounded-lg transition-all border ${
+                    terminalTrusted
+                      ? 'bg-gold-500/10 hover:bg-gold-500/20 text-gold-400 border-gold-500/30'
+                      : 'bg-slate-900/50 text-slate-600 border-slate-800 cursor-not-allowed'
+                  }`}
+                  title={terminalTrusted ? 'Switch staff with PIN' : 'Trust this terminal in Settings -> Trusted Terminals to enable PIN switching'}
+                >
+                  <UserCheck size={14} />
+                  <span className="text-[10px] font-black uppercase tracking-widest hidden sm:block">Switch Staff</span>
+                </button>
+              )}
+
               <button
                 onClick={logout}
                 className="flex items-center gap-2 px-3 py-1.5 bg-red-500/10 hover:bg-red-500 text-red-500 hover:text-white rounded-lg transition-all border border-red-500/20 group"
@@ -1535,6 +1567,15 @@ activeView === 'STOCK_COUNT' ? (
           mode={activeSession ? 'CLOSE' : 'OPEN'}
           onClose={() => setShowSessionModal(false)}
           onSuccess={fetchInitialData}
+        />
+      )}
+      {currentUser?.restaurant_id && (
+        <StaffPinSwitcherModal
+          open={showPinSwitcher}
+          restaurantId={currentUser.restaurant_id}
+          currentStaffEmail={currentUser.email || undefined}
+          onClose={() => setShowPinSwitcher(false)}
+          onSwitched={(data) => completeLogin?.(data)}
         />
       )}
     </div>

@@ -301,9 +301,9 @@ export async function registerRestaurant(
   try {
     const client = getCloudClient();
 
-    // Trial period: 30 days from now
+    // Trial period: 14 days from now (matches backend TRIAL_DAYS = 14)
     const trialEndsAt = new Date();
-    trialEndsAt.setDate(trialEndsAt.getDate() + 30);
+    trialEndsAt.setDate(trialEndsAt.getDate() + 14);
 
     const { data: restaurant, error } = await client
       .from('restaurants_cloud')

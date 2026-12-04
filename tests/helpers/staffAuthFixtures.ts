@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import bcrypt from 'bcrypt';
-import type { PrismaClient } from '@prisma/client';
+import { PrismaClient } from '@prisma/client';
+import { StaffDeviceService } from '../../src/api/services/auth/StaffDeviceService';
 
 export type StaffAuthFixture = {
     email: string;
@@ -12,6 +13,9 @@ export type StaffLoginResult = {
     status: number;
     body: any;
 };
+
+const fixturePrisma = new PrismaClient();
+const fixtureDeviceService = new StaffDeviceService(fixturePrisma);
 
 /**
  * Complete a synthetic staff fixture's email/password prerequisites without
@@ -68,15 +72,49 @@ export async function loginStaffWithPassword(
     });
 }
 
+/**
+ * Authenticates via password and explicitly trusts the fixture terminal.
+ * Managers/owners/super-admins use `POST /api/terminals/trust`; non-manager
+ * fixtures fall back to direct StaffDeviceService terminal trust in test setup.
+ */
 export async function enrollStaffDevice(
     loginUrl: string,
     credentials: StaffAuthFixture,
 ): Promise<StaffLoginResult> {
     const result = await loginStaffWithPassword(loginUrl, credentials, true);
-    if (result.status !== 200 || result.body?.device?.enrolled !== true) {
-        throw new Error(`Staff fixture password enrollment failed (${result.status}): ${result.body?.code || result.body?.error || 'unexpected response'}`);
+    if (result.status !== 200 || !result.body?.tokens?.access_token || !result.body?.staff?.id || !result.body?.staff?.restaurant_id) {
+        throw new Error(`Staff fixture password login failed (${result.status}): ${result.body?.code || result.body?.error || 'unexpected response'}`);
     }
-    return result;
+
+    const trustUrl = new URL('/api/terminals/trust', loginUrl).toString();
+    const trustRes = await fetch(trustUrl, {
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${result.body.tokens.access_token}`,
+        },
+        body: JSON.stringify({
+            device_fingerprint: credentials.deviceFingerprint,
+            device_name: 'R5 test fixture',
+        }),
+    });
+
+    if (trustRes.ok) {
+        return result;
+    }
+
+    if (trustRes.status === 403) {
+        await fixtureDeviceService.trustTerminal({
+            restaurantId: result.body.staff.restaurant_id,
+            trustedByStaffId: result.body.staff.id,
+            fingerprint: credentials.deviceFingerprint,
+            name: 'R5 test fixture',
+        });
+        return result;
+    }
+
+    const trustBody = await trustRes.json().catch(() => ({}));
+    throw new Error(`Staff fixture terminal trust failed (${trustRes.status}): ${trustBody?.code || trustBody?.error || 'unexpected response'}`);
 }
 
 export async function loginStaffWithPin(

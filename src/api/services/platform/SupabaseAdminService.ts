@@ -5,6 +5,7 @@
 // transition on known results. Timeouts resolve to UNKNOWN (never failure).
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import { config } from '../../../config/env';
+import { getTrialDays } from '../tenant/getTenantAccess';
 
 export const PROVIDER_TIMEOUT_MS = 10000;
 
@@ -148,7 +149,7 @@ export class SupabaseAdminService implements SupabaseInvitePort, CloudRegisterPo
     const c = getServiceClient();
     if (!c) return { outcome: 'UNKNOWN', code: 'SUPABASE_NETWORK' };
 
-    const trialEndsAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+    const trialEndsAt = new Date(Date.now() + getTrialDays() * 24 * 60 * 60 * 1000).toISOString();
     const res: any = await raced(() =>
       c.from('restaurants_cloud').insert({
         restaurant_id: payload.restaurant_id,

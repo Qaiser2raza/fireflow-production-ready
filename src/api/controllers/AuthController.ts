@@ -451,11 +451,13 @@ export class AuthController {
         }
       }
 
-      // A successful full credential login is the only enrollment path. A
-      // client fingerprint is never sufficient to create trust by itself.
-      if (isPasswordMode && device) {
-        await this.staffDeviceService.trust(staff.id, staff.restaurant_id, device);
-      } else if (isPinMode && device) {
+      const deviceTrusted = device
+        ? await this.staffDeviceService.isTrusted(staff.id, staff.restaurant_id, device.fingerprint)
+        : false;
+
+      // Password login alone never auto-trusts a terminal. Only an explicit
+      // owner/manager trust action (`POST /api/terminals/trust`) grants PIN trust.
+      if (isPinMode && device) {
         await this.staffDeviceService.touch(staff.id, staff.restaurant_id, device.fingerprint);
       }
 
@@ -513,7 +515,7 @@ export class AuthController {
           is_email_verified: staff.is_email_verified,
           last_login: lastLoginAt
         },
-        device: { trusted: Boolean(device), enrolled: isPasswordMode && Boolean(device) },
+        device: { trusted: deviceTrusted, enrolled: false },
         restaurant: staff.restaurants,
         // Task 04: null for a fully entitled tenant, otherwise a banner payload.
         warning: tenantAccess ? buildTenantAccessWarning(tenantAccess) : null,
@@ -792,10 +794,10 @@ export class AuthController {
     // Raw refresh token: cookie only, never in the response body.
     userSessionService.setRefreshCookie(res, issued.token);
 
-    // Mirror the staff login device enrolment so PIN fast-auth keeps working.
-    if (device) {
-      await this.staffDeviceService.trust(staff.id, membership.restaurant_id, device).catch(() => { });
-    }
+    // Password login never implicitly trusts a terminal for fast PIN switching.
+    const deviceTrusted = device
+      ? await this.staffDeviceService.isTrusted(staff.id, membership.restaurant_id, device.fingerprint)
+      : false;
 
     const lastLogin = new Date();
     await this.prisma.staff.update({
@@ -832,7 +834,7 @@ export class AuthController {
         is_email_verified: staff.is_email_verified,
         last_login: lastLogin,
       },
-      device: { trusted: Boolean(device), enrolled: Boolean(device) },
+      device: { trusted: deviceTrusted, enrolled: false },
       restaurant: membership.restaurant,
       // Task 04: null for a fully entitled tenant, otherwise a banner payload.
       warning: tenantAccess ? buildTenantAccessWarning(tenantAccess) : null,

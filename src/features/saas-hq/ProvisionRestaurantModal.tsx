@@ -13,7 +13,7 @@ import { validateProvisionForm } from './provisionHelpers';
 //  - the handover step states plainly that the PIN cannot be retrieved later.
 
 interface ProvisionResponse {
-  restaurant: { id: string; name: string; slug: string | null };
+  restaurant: { id: string; name: string; slug: string | null; subscription_status?: string };
   ownerStaff: {
     id: string;
     name: string;
@@ -21,6 +21,11 @@ interface ProvisionResponse {
     must_change_pin: boolean;
     pin_expires_at: string | null;
     temporary_pin: string;
+  };
+  ownerAccount?: {
+    email: string;
+    role: string;
+    login_url: string;
   };
   owner_invite_id: string;
 }
@@ -45,10 +50,11 @@ export const ProvisionRestaurantModal: React.FC<ProvisionRestaurantModalProps> =
   const [phone, setPhone] = useState('');
   const [address, setAddress] = useState('');
   const [plan, setPlan] = useState<'BASIC' | 'STANDARD' | 'PREMIUM' | 'ENTERPRISE'>('STANDARD');
-  const [status, setStatus] = useState<'trial' | 'active'>('trial');
+  const [status, setStatus] = useState<'TRIAL' | 'ACTIVE'>('TRIAL');
   const [ownerName, setOwnerName] = useState('');
   const [ownerEmail, setOwnerEmail] = useState('');
   const [ownerPhone, setOwnerPhone] = useState('');
+  const [ownerPassword, setOwnerPassword] = useState('');
 
   if (!open) return null;
 
@@ -56,8 +62,8 @@ export const ProvisionRestaurantModal: React.FC<ProvisionRestaurantModalProps> =
 
   const resetForm = () => {
     setName(''); setSlug(''); setCity(''); setPhone(''); setAddress('');
-    setOwnerName(''); setOwnerEmail(''); setOwnerPhone('');
-    setPlan('STANDARD'); setStatus('trial');
+    setOwnerName(''); setOwnerEmail(''); setOwnerPhone(''); setOwnerPassword('');
+    setPlan('STANDARD'); setStatus('TRIAL');
   };
 
   const dismissSecret = () => {
@@ -70,7 +76,7 @@ export const ProvisionRestaurantModal: React.FC<ProvisionRestaurantModalProps> =
   };
 
   const submit = async () => {
-    const validation = validateProvisionForm({ name, slug, ownerName, ownerEmail });
+    const validation = validateProvisionForm({ name, slug, ownerName, ownerEmail, ownerPassword });
     if (validation) { setError(validation); return; }
 
     setError(null);
@@ -90,6 +96,7 @@ export const ProvisionRestaurantModal: React.FC<ProvisionRestaurantModalProps> =
           owner_name: ownerName.trim(),
           owner_email: ownerEmail.trim(),
           owner_phone: ownerPhone.trim() || undefined,
+          ...(ownerPassword.length > 0 ? { owner_password: ownerPassword } : {}),
         }),
       });
       const data = await res.json();
@@ -157,9 +164,9 @@ export const ProvisionRestaurantModal: React.FC<ProvisionRestaurantModalProps> =
               </div>
               <div>
                 <label className={LABEL_CLASS}>Subscription status</label>
-                <select className={INPUT_CLASS} value={status} onChange={e => setStatus(e.target.value as any)}>
-                  <option value="trial">TRIAL (30 days)</option>
-                  <option value="active">ACTIVE</option>
+                <select className={INPUT_CLASS} value={status} onChange={e => setStatus(e.target.value as 'TRIAL' | 'ACTIVE')}>
+                  <option value="TRIAL">TRIAL (14 days)</option>
+                  <option value="ACTIVE">ACTIVE</option>
                 </select>
               </div>
               <div className="md:col-span-2">
@@ -175,10 +182,21 @@ export const ProvisionRestaurantModal: React.FC<ProvisionRestaurantModalProps> =
                 <input className={INPUT_CLASS} value={ownerEmail} onChange={e => setOwnerEmail(e.target.value)} placeholder="owner@example.com"
                   type="email" autoComplete="off" />
               </div>
-              <div className="md:col-span-2">
+              <div>
                 <label className={LABEL_CLASS}>Owner phone</label>
                 <input className={INPUT_CLASS} value={ownerPhone} onChange={e => setOwnerPhone(e.target.value)} placeholder="+92-…"
                   autoComplete="off" />
+              </div>
+              <div>
+                <label className={LABEL_CLASS}>Owner password (optional, min 10 chars)</label>
+                <input
+                  className={INPUT_CLASS}
+                  type="password"
+                  value={ownerPassword}
+                  onChange={e => setOwnerPassword(e.target.value)}
+                  placeholder="Immediate owner login password"
+                  autoComplete="new-password"
+                />
               </div>
             </div>
 
@@ -224,6 +242,12 @@ export const ProvisionRestaurantModal: React.FC<ProvisionRestaurantModalProps> =
                 <div><span className="text-slate-500 print:text-black/60 text-[10px] font-black uppercase tracking-widest block mb-1">Slug</span><span className="text-white print:text-black font-bold">{result.restaurant.slug || '—'}</span></div>
                 <div><span className="text-slate-500 print:text-black/60 text-[10px] font-black uppercase tracking-widest block mb-1">Manager</span><span className="text-white print:text-black font-bold">{result.ownerStaff.name} ({result.ownerStaff.role})</span></div>
                 <div><span className="text-slate-500 print:text-black/60 text-[10px] font-black uppercase tracking-widest block mb-1">PIN expires (unused)</span><span className="text-white print:text-black font-bold">{expiryLabel}</span></div>
+                {result.ownerAccount && (
+                  <>
+                    <div><span className="text-slate-500 print:text-black/60 text-[10px] font-black uppercase tracking-widest block mb-1">Owner login email</span><span className="text-white print:text-black font-bold">{result.ownerAccount.email}</span></div>
+                    <div><span className="text-slate-500 print:text-black/60 text-[10px] font-black uppercase tracking-widest block mb-1">Login URL</span><span className="text-gold-400 print:text-black font-mono text-xs">{typeof window !== 'undefined' ? window.location.origin : ''}{result.ownerAccount.login_url}</span></div>
+                  </>
+                )}
               </div>
 
               <div className="mt-6">

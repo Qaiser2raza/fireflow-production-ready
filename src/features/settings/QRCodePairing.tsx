@@ -3,7 +3,7 @@ import { QrCode, Copy, RefreshCw, CheckCircle2, Clock, Smartphone, AlertCircle, 
 import { useAppContext } from '../../client/App';
 import { useRestaurant } from '../../client/RestaurantContext';
 import { QRCodeSVG } from 'qrcode.react';
-import { getDeviceFingerprint } from '../../shared/lib/deviceFingerprint';
+import { getTrustedDeviceFingerprint } from '../../shared/lib/deviceFingerprint';
 import { fetchWithAuth } from '../../shared/lib/authInterceptor';
 
 interface PairingCode {
@@ -39,7 +39,12 @@ export const QRCodePairing: React.FC = () => {
     const [error, setError] = useState<string | null>(null);
     const [selectedDuration, setSelectedDuration] = useState<number>(8); // Default 8h
     const [selectedStaffId, setSelectedStaffId] = useState<string>('');
+    const [fingerprint, setFingerprint] = useState<string>('');
     const { servers } = useAppContext();
+
+    useEffect(() => {
+        getTrustedDeviceFingerprint().then((fp) => setFingerprint(fp || '')).catch(() => setFingerprint(''));
+    }, []);
 
     // Fetch paired devices on mount and every 10s
     const hasInitiallyFetched = useRef(false);
@@ -164,7 +169,6 @@ export const QRCodePairing: React.FC = () => {
     };
 
     const qrData = pairingCode?.qr_payload || '';
-    const fingerprint = getDeviceFingerprint();
 
     return (
         <div className="h-full w-full bg-slate-950 p-6 overflow-y-auto">
