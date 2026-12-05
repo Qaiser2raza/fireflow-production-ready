@@ -2426,6 +2426,39 @@ app.post('/api/orders/:id/settle', authMiddleware, sessionGateMiddleware, async 
             return res.status(400).json({ error: 'Valid payment amount required' });
         }
 
+        // Payment-level idempotency: a replay carrying a stable client
+        // idempotency key (payload.id / idempotency_key) returns the existing
+        // payment + order state (200) without inserting duplicate payment rows
+        // or duplicate accounting journal lines. Matched against the
+        // payments.external_reference column, tenant-scoped to this order.
+        const paymentIdempotencyKey = req.body.id || req.body.idempotency_key || req.body.external_reference;
+        if (paymentIdempotencyKey) {
+            const existingPayment = await prisma.payments.findFirst({
+                where: {
+                    restaurant_id: req.restaurantId,
+                    order_id: id,
+                    external_reference: paymentIdempotencyKey
+                }
+            });
+            if (existingPayment) {
+                const order = await prisma.orders.findFirst({
+                    where: { id, restaurant_id: req.restaurantId },
+                    include: {
+                        order_items: { include: { menu_item_variants: true } },
+                        payments: true,
+                        transactions: true
+                    }
+                });
+                res.setHeader('X-Payment-Replay', 'true');
+                return res.status(200).json({
+                    success: true,
+                    payment: existingPayment,
+                    order,
+                    idempotentReplay: true
+                });
+            }
+        }
+
         // ?? M017 Phase A: settlement idempotency (storage-layer enforced) ??
         // Deterministic identity derived from the stable inputs of the settle
         // request: the tenant-scoped order id. An order settles exactly once;

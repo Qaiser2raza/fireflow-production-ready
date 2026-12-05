@@ -35,6 +35,28 @@ export abstract class BaseOrderService implements IOrderService {
 
     async createOrder(data: CreateOrderDTO): Promise<orders> {
         return await prisma.$transaction(async (tx) => {
+            // Idempotency: a replay of CREATE_ORDER carrying a stable client id
+            // returns the existing order verbatim (items + breakdown) instead of
+            // creating a duplicate order, duplicate items, or a duplicate
+            // ORDER_CREATED outbox event.
+            if (data.id) {
+                const existing = await tx.orders.findFirst({
+                    where: { id: data.id, restaurant_id: data.restaurant_id },
+                    include: {
+                        order_items: {
+                            include: {
+                                menu_item_variants: true
+                            }
+                        },
+                        dine_in_orders: true,
+                        takeaway_orders: true,
+                        delivery_orders: true,
+                        reservation_orders: true
+                    }
+                });
+                if (existing) return existing;
+            }
+
             // 1. Create Base Order
             const timestamp = new Date();
             const order_number = data.order_number || `ORD-${timestamp.getHours()}${timestamp.getMinutes()}${timestamp.getSeconds()}-${Math.random().toString(36).substring(2, 5).toUpperCase()}`;

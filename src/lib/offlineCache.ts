@@ -5,10 +5,25 @@
 // Changes: Added TTL, cleanup, and expiration handling
 
 import { openDB, DBSchema, IDBPDatabase } from 'idb';
+import { isTerminalTrusted } from '../shared/lib/deviceFingerprint';
 
 interface CacheEntry<T> {
   value: T;
   expires: number;
+}
+
+export interface OfflineMutation {
+  mutationId: string;
+  restaurantId: string;
+  type: 'CREATE_ORDER' | 'UPDATE_ORDER' | 'PROCESS_PAYMENT';
+  orderId: string;
+  endpoint: string;
+  method: 'POST' | 'PUT' | 'PATCH';
+  payload: Record<string, unknown>;
+  createdAt: number;
+  retryCount: number;
+  status: 'PENDING' | 'SYNCING' | 'FAILED';
+  lastError?: string;
 }
 
 interface CacheDB extends DBSchema {
@@ -20,11 +35,17 @@ interface CacheDB extends DBSchema {
     key: string;
     value: CacheEntry<any>;
   };
+  offline_mutations: {
+    key: string;
+    value: OfflineMutation;
+    indexes: { 'by-createdAt': number; 'by-status': string };
+  };
 }
 
 const DB_NAME = 'FireflowCache';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const DEFAULT_TTL_DAYS = 7;
+const MAX_RETRY_COUNT = 5;
 
 let dbInstance: IDBPDatabase<CacheDB> | null = null;
 
@@ -35,13 +56,20 @@ async function getDB(): Promise<IDBPDatabase<CacheDB>> {
   if (dbInstance) return dbInstance;
 
   dbInstance = await openDB<CacheDB>(DB_NAME, DB_VERSION, {
-    upgrade(db) {
-      // Create object stores if they don't exist
+    upgrade(db, oldVersion) {
+      // Create object stores if they don't exist (fresh install)
       if (!db.objectStoreNames.contains('configs')) {
         db.createObjectStore('configs');
       }
       if (!db.objectStoreNames.contains('orders')) {
         db.createObjectStore('orders');
+      }
+      // v1 -> v2 migration: add the offline mutation queue store + indexes.
+      // Existing configs/orders stores are preserved untouched.
+      if (oldVersion < 2 && !db.objectStoreNames.contains('offline_mutations')) {
+        const store = db.createObjectStore('offline_mutations', { keyPath: 'mutationId' });
+        store.createIndex('by-createdAt', 'createdAt');
+        store.createIndex('by-status', 'status');
       }
     },
   });
@@ -227,4 +255,149 @@ export async function initializeCache(): Promise<void> {
   } catch (error) {
     console.error('Failed to initialize cache:', error);
   }
+}
+
+/**
+ * Enqueue an offline mutation for later sync. Generates a UUID mutationId,
+ * stamps createdAt, sets retryCount = 0 and status = 'PENDING'.
+ * Returns the assigned mutationId.
+ */
+export async function queueMutation(
+  mutation: Omit<OfflineMutation, 'mutationId' | 'createdAt' | 'retryCount' | 'status'>
+): Promise<string> {
+  // Trusted-terminal guard: never queue an offline mutation on an untrusted
+  // terminal. This keeps the offline queue writable only by terminals the
+  // backend has explicitly paired/activated for this restaurant.
+  if (!isTerminalTrusted(mutation.restaurantId)) {
+    throw new Error('TERMINAL_NOT_TRUSTED');
+  }
+
+  const db = await getDB();
+  const mutationId = crypto.randomUUID();
+  const entry: OfflineMutation = {
+    ...mutation,
+    mutationId,
+    createdAt: Date.now(),
+    retryCount: 0,
+    status: 'PENDING'
+  };
+  await db.put('offline_mutations', entry);
+  return mutationId;
+}
+
+/**
+ * Fetch all PENDING mutations in FIFO order (oldest createdAt first),
+ * optionally scoped to one restaurant.
+ */
+export async function getPendingMutations(restaurantId?: string): Promise<OfflineMutation[]> {
+  const db = await getDB();
+  const tx = db.transaction('offline_mutations', 'readonly');
+  const store = tx.objectStore('offline_mutations');
+  const index = store.index('by-createdAt');
+  const all = await index.getAll();
+  await tx.done;
+  let filtered = all.filter((m): m is OfflineMutation => m.status === 'PENDING');
+  if (restaurantId) {
+    filtered = filtered.filter((m) => m.restaurantId === restaurantId);
+  }
+  return filtered.sort((a, b) => a.createdAt - b.createdAt);
+}
+
+/**
+ * Fetch the oldest PENDING mutation (head of the FIFO queue),
+ * optionally scoped to one restaurant.
+ */
+export async function getNextMutation(restaurantId?: string): Promise<OfflineMutation | undefined> {
+  const pending = await getPendingMutations(restaurantId);
+  return pending[0];
+}
+
+/**
+ * Mark a mutation as SYNCING (in-flight). No-op if the mutation does not exist.
+ */
+export async function markMutationSyncing(mutationId: string): Promise<void> {
+  const db = await getDB();
+  const existing = await db.get('offline_mutations', mutationId);
+  if (!existing) return;
+  existing.status = 'SYNCING';
+  await db.put('offline_mutations', existing);
+}
+
+/**
+ * Mark a mutation as synced by removing it from the queue. No-op if missing.
+ */
+export async function markMutationSynced(mutationId: string): Promise<void> {
+  const db = await getDB();
+  await db.delete('offline_mutations', mutationId);
+}
+
+/**
+ * Mark a mutation as FAILED, increment retryCount and record lastError.
+ * No-op if the mutation does not exist.
+ */
+export async function markMutationFailed(mutationId: string, lastError?: string): Promise<void> {
+  const db = await getDB();
+  const existing = await db.get('offline_mutations', mutationId);
+  if (!existing) return;
+  existing.status = 'FAILED';
+  existing.retryCount += 1;
+  existing.lastError = lastError;
+  await db.put('offline_mutations', existing);
+}
+
+/**
+ * Reset a FAILED mutation back to PENDING WITHOUT incrementing retryCount.
+ * Used by the flush engine on transient network errors so a dropped connection
+ * never burns a retry budget. No-op if the mutation does not exist.
+ */
+export async function resetMutationPending(mutationId: string): Promise<void> {
+  const db = await getDB();
+  const existing = await db.get('offline_mutations', mutationId);
+  if (!existing) return;
+  existing.status = 'PENDING';
+  existing.lastError = undefined;
+  await db.put('offline_mutations', existing);
+}
+
+/**
+ * Reset FAILED mutations back to PENDING for retry (up to MAX_RETRY_COUNT).
+ * Optionally scoped to one restaurant. Returns the mutations that were retried.
+ */
+export async function retryFailedMutations(restaurantId?: string): Promise<OfflineMutation[]> {
+  const db = await getDB();
+  const tx = db.transaction('offline_mutations', 'readwrite');
+  const store = tx.objectStore('offline_mutations');
+  const index = store.index('by-status');
+  const failed = await index.getAll('FAILED');
+  const retried: OfflineMutation[] = [];
+  for (const m of failed) {
+    if (restaurantId && m.restaurantId !== restaurantId) continue;
+    if (m.retryCount >= MAX_RETRY_COUNT) continue;
+    m.status = 'PENDING';
+    m.lastError = undefined;
+    await store.put(m);
+    retried.push(m);
+  }
+  await tx.done;
+  return retried;
+}
+
+/**
+ * Return queue statistics: counts of PENDING / SYNCING / FAILED and total.
+ */
+export async function getMutationStats(): Promise<{
+  pending: number;
+  syncing: number;
+  failed: number;
+  total: number;
+}> {
+  const db = await getDB();
+  const tx = db.transaction('offline_mutations', 'readonly');
+  const store = tx.objectStore('offline_mutations');
+  const all = await store.getAll();
+  await tx.done;
+  const pending = all.filter((m) => m.status === 'PENDING').length;
+  const syncing = all.filter((m) => m.status === 'SYNCING').length;
+  const failed = all.filter((m) => m.status === 'FAILED').length;
+  return { pending, syncing, failed, total: all.length };
 }

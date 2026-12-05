@@ -66,6 +66,17 @@ import {
   syncTerminalTrust,
   TERMINAL_TRUST_CHANGED_EVENT,
 } from '../shared/lib/deviceFingerprint';
+import {
+  cacheSet,
+  cacheGet,
+  queueMutation
+} from '../lib/offlineCache';
+import {
+  startOfflineSyncLoop,
+  isFlushActive,
+  retryAndFlush,
+  getMutationStats
+} from '../lib/offlineSyncEngine';
 // --- 1. CONTEXT DEFINITION ---
 import { AppContext, useAppContext } from './contexts/AppContext';
 import { CashSessionModal } from '../operations/pos/components/CashSessionModal';
@@ -120,6 +131,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [connectionStatus, setConnectionStatus] = useState<'connected' | 'disconnected'>('connected');
   const [lastSyncAt, setLastSyncAt] = useState<Date>(new Date());
   const [notifications, setNotifications] = useState<Notification[]>([]);
+
+  // Offline POS queue state
+  const [offlineQueueStats, setOfflineQueueStats] = useState<{ pending: number; syncing: number; failed: number; total: number }>({ pending: 0, syncing: 0, failed: 0, total: 0 });
+  const flushCleanupRef = useRef<(() => void) | null>(null);
 
   // Debounce timer for fetchInitialData to prevent duplicate concurrent requests
   const fetchDebounceTimerRef = useRef<NodeJS.Timeout | null>(null);
@@ -255,12 +270,40 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       } else {
         setActiveSession(null);
       }
-      
+
+      // Cache POS reference data on a trusted terminal for offline hydration
+      if (isTerminalTrusted(restaurantId)) {
+        void Promise.all([
+          cacheSet('orders', `menu_items_${restaurantId}`, Array.isArray(menuData) ? menuData : []),
+          cacheSet('orders', `menu_categories_${restaurantId}`, Array.isArray(catData) ? catData : []),
+          cacheSet('orders', `tables_${restaurantId}`, Array.isArray(tablesData) ? tablesData : []),
+          cacheSet('orders', `orders_${restaurantId}`, mappedOrders)
+        ]);
+      }
+
       setConnectionStatus('connected');
       setLastSyncAt(new Date());
     } catch (err) {
       console.error("Sync Failed:", err);
       setConnectionStatus('disconnected');
+
+      // Offline hydration: trusted terminal reads POS state from IndexedDB cache
+      const restaurantId = user.restaurant_id || localStorage.getItem('restaurant_id');
+      if (restaurantId && isTerminalTrusted(restaurantId) && (!navigator.onLine || err instanceof TypeError)) {
+        void (async () => {
+          const [cachedMenu, cachedCats, cachedTables, cachedOrders] = await Promise.all([
+            cacheGet<any[]>('orders', `menu_items_${restaurantId}`),
+            cacheGet<any[]>('orders', `menu_categories_${restaurantId}`),
+            cacheGet<any[]>('orders', `tables_${restaurantId}`),
+            cacheGet<Order[]>('orders', `orders_${restaurantId}`)
+          ]);
+          if (cachedMenu) setMenuItems(cachedMenu.map((m: any) => ({ ...m, price: Number(m.price || 0), available: m.is_available ?? m.available ?? true, is_available: m.is_available ?? m.available ?? true })));
+          if (cachedCats) setMenuCategories(cachedCats);
+          if (cachedTables) setTables(cachedTables);
+          if (cachedOrders) setOrders(cachedOrders);
+          addNotification('info', 'Running offline — showing cached POS data.');
+        })();
+      }
     } finally {
       setLoading(false);
       setIsRestaurantLoading(false);
@@ -281,6 +324,44 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       fetchDebounceTimerRef.current = null;
     }, 300);
   };
+
+  const refreshQueueStats = useCallback(async () => {
+    try {
+      const stats = await getMutationStats();
+      setOfflineQueueStats(stats);
+    } catch {
+      // IndexedDB may be unavailable in some environments; treat as empty
+      setOfflineQueueStats({ pending: 0, syncing: 0, failed: 0, total: 0 });
+    }
+  }, []);
+
+  // Background sync loop: runs while a restaurant session is active.
+  useEffect(() => {
+    if (!currentUser?.restaurant_id) {
+      if (flushCleanupRef.current) {
+        flushCleanupRef.current();
+        flushCleanupRef.current = null;
+      }
+      return;
+    }
+    const restaurantId = currentUser.restaurant_id;
+    const getAuthHeaders = (): Record<string, string> => {
+      const token = localStorage.getItem('accessToken');
+      return token ? { Authorization: `Bearer ${token}` } : {};
+    };
+    const onOrderSynced = async () => {
+      await debouncedFetchInitialData();
+      void refreshQueueStats();
+    };
+    flushCleanupRef.current = startOfflineSyncLoop(restaurantId, getAuthHeaders, onOrderSynced);
+    void refreshQueueStats();
+    return () => {
+      if (flushCleanupRef.current) {
+        flushCleanupRef.current();
+        flushCleanupRef.current = null;
+      }
+    };
+  }, [currentUser?.restaurant_id, debouncedFetchInitialData, refreshQueueStats]);
 
   /** Last successful auth response, kept so a reload can re-hydrate the shell. */
   function readStoredStaff(): any | null {
@@ -865,29 +946,102 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       },
       addOrder: async (order: any) => {
-        const restaurant_id = currentUser?.restaurant_id || localStorage.getItem('restaurant_id');
-        const res = await fetchWithAuth(`${API_URL}/orders`, {
-          method: 'POST',
-          body: JSON.stringify({ ...order, restaurant_id })
-        });
-        if (!res.ok) return null;
-        const result = await res.json();
-        await debouncedFetchInitialData();
-        return result;
-      },
-      updateOrder: async (order: any) => {
-        const restaurant_id = currentUser?.restaurant_id || localStorage.getItem('restaurant_id');
-        const res = await fetchWithAuth(`${API_URL}/orders/${order.id}`, {
-          method: 'PATCH',
-          body: JSON.stringify({ ...order, restaurant_id })
-        });
-        if (!res.ok) {
-          console.error('[AppContext] updateOrder failed:', await res.text());
+        const restaurant_id = currentUser?.restaurant_id || localStorage.getItem('restaurant_id') || '';
+        const id = order.id || crypto.randomUUID();
+        const payload = { ...order, id, restaurant_id };
+
+        const goOffline = async () => {
+          if (!isTerminalTrusted(restaurant_id)) {
+            addNotification('error', 'Offline POS requires a trusted terminal.');
+            return null;
+          }
+          const mutationId = await queueMutation({
+            restaurantId: restaurant_id,
+            type: 'CREATE_ORDER',
+            orderId: id,
+            endpoint: `${API_URL}/orders`,
+            method: 'POST',
+            payload: { ...payload }
+          });
+          const optimisticOrder = {
+            ...payload,
+            id,
+            status: 'ACTIVE',
+            payment_status: 'UNPAID',
+            created_at: new Date().toISOString(),
+            order_items: Array.isArray(order.items) ? order.items : [],
+            _offline: true,
+            _mutationId: mutationId
+          } as any;
+          setOrders((prev: any) => [...prev, optimisticOrder]);
+          void cacheSet('orders', `orders_${restaurant_id}`, [...(orders || []), optimisticOrder]);
+          window.dispatchEvent(new CustomEvent('fireflow:offline-queue-changed'));
+          void refreshQueueStats();
+          addNotification('info', 'Order saved offline — will sync when reconnected.');
+          return optimisticOrder;
+        };
+
+        if (!navigator.onLine) return goOffline();
+        try {
+          const res = await fetchWithAuth(`${API_URL}/orders`, {
+            method: 'POST',
+            body: JSON.stringify(payload)
+          });
+          if (!res.ok) return null;
+          const result = await res.json();
+          await debouncedFetchInitialData();
+          return result;
+        } catch (e: any) {
+          if (e instanceof TypeError || !navigator.onLine) return goOffline();
+          addNotification('error', e.message);
           return null;
         }
-        const result = await res.json();
-        await debouncedFetchInitialData();
-        return result;
+      },
+      updateOrder: async (order: any) => {
+        const restaurant_id = currentUser?.restaurant_id || localStorage.getItem('restaurant_id') || '';
+        const id = order.id;
+        const payload = { ...order, restaurant_id };
+        const endpoint = `${API_URL}/orders/${id}`;
+
+        const goOffline = async () => {
+          if (!isTerminalTrusted(restaurant_id)) {
+            addNotification('error', 'Offline POS requires a trusted terminal.');
+            return null;
+          }
+          const mutationId = await queueMutation({
+            restaurantId: restaurant_id,
+            type: 'UPDATE_ORDER',
+            orderId: id,
+            endpoint,
+            method: 'PATCH',
+            payload: { ...payload }
+          });
+          setOrders((prev: any) => prev.map((o: any) => (o.id === id ? { ...o, ...payload, _offline: true, _mutationId: mutationId } : o)));
+          void cacheSet('orders', `orders_${restaurant_id}`, (orders || []).map((o: any) => (o.id === id ? { ...o, ...payload, _offline: true, _mutationId: mutationId } : o)));
+          window.dispatchEvent(new CustomEvent('fireflow:offline-queue-changed'));
+          void refreshQueueStats();
+          addNotification('info', 'Order update saved offline — will sync when reconnected.');
+          return { id, ...payload };
+        };
+
+        if (!navigator.onLine) return goOffline();
+        try {
+          const res = await fetchWithAuth(endpoint, {
+            method: 'PATCH',
+            body: JSON.stringify(payload)
+          });
+          if (!res.ok) {
+            console.error('[AppContext] updateOrder failed:', await res.text());
+            return null;
+          }
+          const result = await res.json();
+          await debouncedFetchInitialData();
+          return result;
+        } catch (e: any) {
+          if (e instanceof TypeError || !navigator.onLine) return goOffline();
+          addNotification('error', e.message);
+          return null;
+        }
       },
       updateOrderStatus: async (id: string, status: OrderStatus) => {
         await fetchWithAuth(`${API_URL}/orders/${id}`, { method: 'PATCH', body: JSON.stringify({ status }) });
@@ -945,6 +1099,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       deleteStation: async (id: string) => { await fetchWithAuth(`${API_URL}/stations?id=${id}`, { method: 'DELETE' }); debouncedFetchInitialData(); },
       cancelOrder: async (id: string, reason: string, notes?: string) => {
         try {
+          if (!navigator.onLine) {
+            addNotification('error', 'Unavailable while offline');
+            return false;
+          }
           const res = await fetchWithAuth(`${API_URL}/orders/${id}`, {
             method: 'PATCH',
             body: JSON.stringify({
@@ -966,6 +1124,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       },
       voidOrder: async (id: string, reason: string, notes: string, refundMethod: string, managerPin: string) => {
         try {
+          if (!navigator.onLine) {
+            addNotification('error', 'Unavailable while offline');
+            return false;
+          }
           // 1. Verify Manager PIN first
           const verifyRes = await fetchWithAuth(`${API_URL}/auth/verify-pin`, {
             method: 'POST',
@@ -1021,24 +1183,56 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       },
       processPayment: async (orderId: string, transaction: any) => {
-        try {
-          // Extract breakdown and flags for API consistency
-          const breakdown = transaction.breakdown || {};
-          const payload = {
-            ...transaction,
-            tax: transaction.tax ?? breakdown?.tax,
-            service_charge: transaction.service_charge ?? breakdown?.serviceCharge,
-            discount: transaction.discount ?? breakdown?.discount,
-            delivery_fee: transaction.delivery_fee ?? breakdown?.deliveryFee,
-            // Include flags
-            tax_enabled: transaction.tax_enabled ?? breakdown?.tax_enabled,
-            service_charge_enabled: transaction.service_charge_enabled ?? breakdown?.service_charge_enabled,
-            delivery_fee_enabled: transaction.delivery_fee_enabled ?? breakdown?.delivery_fee_enabled,
-            tax_type: transaction.tax_type ?? breakdown?.tax_type,
-            restaurant_id: currentUser?.restaurant_id,
-            staff_id: currentUser?.id
-          };
+        // Stable client idempotency key so a retry/replay never creates a
+        // duplicate payment or journal line server-side.
+        const paymentId = transaction.id || `txn_${crypto.randomUUID()}`;
+        const breakdown = transaction.breakdown || {};
+        const payload = {
+          ...transaction,
+          id: paymentId,
+          idempotency_key: paymentId,
+          external_reference: paymentId,
+          tax: transaction.tax ?? breakdown?.tax,
+          service_charge: transaction.service_charge ?? breakdown?.serviceCharge,
+          discount: transaction.discount ?? breakdown?.discount,
+          delivery_fee: transaction.delivery_fee ?? breakdown?.deliveryFee,
+          // Include flags
+          tax_enabled: transaction.tax_enabled ?? breakdown?.tax_enabled,
+          service_charge_enabled: transaction.service_charge_enabled ?? breakdown?.service_charge_enabled,
+          delivery_fee_enabled: transaction.delivery_fee_enabled ?? breakdown?.delivery_fee_enabled,
+          tax_type: transaction.tax_type ?? breakdown?.tax_type,
+          restaurant_id: currentUser?.restaurant_id,
+          staff_id: currentUser?.id
+        };
 
+        const goOffline = async () => {
+          const restaurant_id = currentUser?.restaurant_id || localStorage.getItem('restaurant_id') || '';
+          if (!isTerminalTrusted(restaurant_id)) {
+            addNotification('error', 'Offline POS requires a trusted terminal.');
+            return false;
+          }
+          const mutationId = await queueMutation({
+            restaurantId: restaurant_id,
+            type: 'PROCESS_PAYMENT',
+            orderId,
+            endpoint: `${API_URL}/orders/${orderId}/settle`,
+            method: 'POST',
+            payload: { ...payload }
+          });
+          setOrders((prev: any) => prev.map((o: any) =>
+            o.id === orderId ? { ...o, payment_status: 'PAID', status: 'CLOSED', _offline: true, _mutationId: mutationId } : o
+          ));
+          void cacheSet('orders', `orders_${restaurant_id}`, (orders || []).map((o: any) =>
+            o.id === orderId ? { ...o, payment_status: 'PAID', status: 'CLOSED', _offline: true, _mutationId: mutationId } : o
+          ));
+          window.dispatchEvent(new CustomEvent('fireflow:offline-queue-changed'));
+          void refreshQueueStats();
+          addNotification('info', 'Payment saved offline — will sync when reconnected.');
+          return true;
+        };
+
+        try {
+          if (!navigator.onLine) return goOffline();
           const res = await fetchWithAuth(`${API_URL}/orders/${orderId}/settle`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -1054,11 +1248,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           debouncedFetchInitialData();
           return true;
         } catch (e: any) {
+          if (e instanceof TypeError || !navigator.onLine) {
+            return goOffline();
+          }
           console.error('Process Payment Error:', e);
           addNotification('error', e.message);
           return false;
         }
       },
+      offlineQueueStats,
+      setOfflineQueueStats,
+      retryAndFlush,
+      isFlushActive,
     } as any}>
       {children}
     </AppContext.Provider>
@@ -1067,7 +1268,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
 // --- 3. THE UI CONTENT WRAPPER ---
 const AppContent = () => {
-  const { currentUser, activeView, setActiveView, login, logout, completeLogin, notifications, fetchInitialData, loading, orders, tables, activeSession, setupRequired, clearSetupRequired, onboardingState, setOnboardingState, sessionBootstrapping } = useAppContext();
+  const { currentUser, activeView, setActiveView, login, logout, completeLogin, notifications, fetchInitialData, loading, orders, tables, activeSession, setupRequired, clearSetupRequired, onboardingState, setOnboardingState, sessionBootstrapping, offlineQueueStats, setOfflineQueueStats, retryAndFlush, isFlushActive, connectionStatus } = useAppContext();
   const navigate = useNavigate();
   const { pathname } = useLocation();
   // Public pre-auth routes. '/' is onboarding when enabled, '/login' is owner sign-in.
@@ -1084,6 +1285,7 @@ const AppContent = () => {
   const [sessionExpired, setSessionExpired] = useState(false);
   const [selectedStockCountId, setSelectedStockCountId] = useState<string | null>(null);
   const [isReceivingStock, setIsReceivingStock] = useState(false);
+  const [flushSyncing, setFlushSyncing] = useState<boolean>(() => isFlushActive());
   const { theme, toggleTheme } = useTheme();
 
   useEffect(() => {
@@ -1093,10 +1295,21 @@ const AppContent = () => {
     const handleTrustChange = () => {
       setTerminalTrusted(isTerminalTrusted(currentUser?.restaurant_id));
     };
+    const handleQueueChanged = async () => {
+      try {
+        const stats = await getMutationStats();
+        setOfflineQueueStats(stats);
+      } catch {
+        setOfflineQueueStats({ pending: 0, syncing: 0, failed: 0, total: 0 });
+      }
+      setFlushSyncing(isFlushActive());
+    };
 
     window.addEventListener('session:expired', handleSessionExpired);
     window.addEventListener(TERMINAL_TRUST_CHANGED_EVENT, handleTrustChange);
+    window.addEventListener('fireflow:offline-queue-changed', handleQueueChanged);
     handleTrustChange();
+    void handleQueueChanged();
 
     fetch('/api/auth/config')
       .then((res) => (res.ok ? res.json() : null))
@@ -1110,6 +1323,7 @@ const AppContent = () => {
     return () => {
       window.removeEventListener('session:expired', handleSessionExpired);
       window.removeEventListener(TERMINAL_TRUST_CHANGED_EVENT, handleTrustChange);
+      window.removeEventListener('fireflow:offline-queue-changed', handleQueueChanged);
     };
   }, [currentUser?.restaurant_id]);
 
@@ -1425,8 +1639,52 @@ let menuItems: any[] = [];
 
             {/* CENTER: Connection Status */}
             <div className="hidden md:flex items-center gap-2 px-3 py-1 bg-slate-900/50 rounded-lg border border-slate-700/50">
-              <div className="w-1.5 h-1.5 rounded-full bg-green-500 animate-pulse"></div>
-              <span className="text-[10px] text-slate-400 font-black uppercase tracking-widest">Live</span>
+              {connectionStatus === 'disconnected' || !navigator.onLine ? (
+                <>
+                  <div className="w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse"></div>
+                  <span className="text-[10px] text-amber-300 font-black uppercase tracking-widest">
+                    Offline
+                  </span>
+                  {offlineQueueStats.total > 0 && (
+                    <span className="text-[10px] text-slate-400 font-black uppercase tracking-widest ml-1">
+                      — {offlineQueueStats.pending} Queued
+                    </span>
+                  )}
+                  {offlineQueueStats.failed > 0 && (
+                    <>
+                      <span className="text-[10px] text-red-400 font-black uppercase tracking-widest ml-1">
+                        — {offlineQueueStats.failed} Failed
+                      </span>
+                      <button
+                        onClick={() => { void retryAndFlush(); }}
+                        className="text-[10px] text-red-300 hover:text-red-200 underline ml-2 disabled:opacity-50 disabled:cursor-not-allowed"
+                        disabled={flushSyncing}
+                      >
+                        Retry
+                      </button>
+                    </>
+                  )}
+                </>
+              ) : flushSyncing || offlineQueueStats.syncing > 0 ? (
+                <>
+                  <div className="w-1.5 h-1.5 rounded-full bg-blue-500 animate-pulse"></div>
+                  <span className="text-[10px] text-blue-300 font-black uppercase tracking-widest">
+                    Syncing
+                  </span>
+                  {offlineQueueStats.syncing > 0 && (
+                    <span className="text-[10px] text-slate-400 font-black uppercase tracking-widest ml-1">
+                      — {offlineQueueStats.syncing} Syncing
+                    </span>
+                  )}
+                </>
+              ) : (
+                <>
+                  <div className="w-1.5 h-1.5 rounded-full bg-green-500 animate-pulse"></div>
+                  <span className="text-[10px] text-green-300 font-black uppercase tracking-widest">
+                    Online
+                  </span>
+                </>
+              )}
             </div>
 
             {/* RIGHT: Notifications + Theme */}

@@ -766,6 +766,10 @@ export interface AppContextType {
     // New Entities & Props
     connectionStatus: 'connected' | 'reconnecting' | 'disconnected';
     lastSyncAt?: Date;
+    offlineQueueStats: { pending: number; syncing: number; failed: number; total: number };
+    setOfflineQueueStats: React.Dispatch<React.SetStateAction<{ pending: number; syncing: number; failed: number; total: number }>>;
+    retryAndFlush: () => Promise<void>;
+    isFlushActive: () => boolean;
     customers: Customer[];
     suppliers: Supplier[];
 
