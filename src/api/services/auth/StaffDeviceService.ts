@@ -49,22 +49,6 @@ export class StaffDeviceService {
     return crypto.createHash('sha256').update(rawToken).digest('hex');
   }
 
-  async isTrusted(staffId: string, restaurantId: string, fingerprint: string): Promise<boolean> {
-    const entry = await (this.prisma as any).staff_devices.findFirst({
-      where: { staff_id: staffId, restaurant_id: restaurantId, device_fingerprint: fingerprint },
-      include: {
-        registered_devices: {
-          select: { device_status: true }
-        }
-      }
-    });
-    if (!entry) return false;
-    // If the parent device is REVOKED or PENDING, trust is revoked
-    const status = entry.registered_devices?.device_status;
-    if (status !== 'ACTIVE') return false;
-    return true;
-  }
-
   static deriveDeviceExternalId(restaurantId: string, fingerprint: string): string {
     return crypto.createHash('sha256').update(`${restaurantId}:${fingerprint}`).digest('hex');
   }

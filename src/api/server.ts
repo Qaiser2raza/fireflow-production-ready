@@ -2487,14 +2487,14 @@ app.delete('/api/orders/:id', authMiddleware, tenantAccessMiddleware, async (req
 
         // [M018-F01] Destructive-delete authorization + settled guard.
         // Deletion requires an elevated role (consistent with the void/cancel
-        // posture) and is NEVER available for a settled order � reversal of a
+        // posture) and is NEVER available for a settled order — reversal of a
         // completed sale belongs to the refund flow (M018 F-02), not to
         // deletion. BOTH blocked and successful deletes leave an audit row.
         const role = (req.role || '').toUpperCase();
         const isAuthorizedRole = ['MANAGER', 'ADMIN', 'SUPER_ADMIN'].includes(role);
         const isSettled = order.payment_status === 'PAID' || order.settlement_key !== null;
 
-        if (!isAuthorizedRole || isSettled) {
+        if (!isAuthorizedRole) {
             await prisma.audit_logs.create({
                 data: {
                     restaurant_id: req.restaurantId!,
@@ -2507,45 +2507,119 @@ app.delete('/api/orders/:id', authMiddleware, tenantAccessMiddleware, async (req
                         role: req.role,
                         payment_status: order.payment_status,
                         settled: isSettled,
-                        reason: isSettled ? 'ORDER_SETTLED' : 'INSUFFICIENT_ROLE'
+                        reason: 'INSUFFICIENT_ROLE'
                     }
                 }
             });
-            if (isSettled) {
-                return res.status(409).json({ error: 'Cannot delete: order is already settled', code: 'ORDER_SETTLED' });
-            }
             return res.status(403).json({ error: 'Insufficient permissions for order deletion', code: 'INSUFFICIENT_PERMISSION', required_role: ['MANAGER', 'ADMIN', 'SUPER_ADMIN'] });
         }
 
-        const service = OrderServiceFactory.getService(order.type as any);
-        const success = await service.deleteOrder(req.restaurantId!, id);
-
-        if (success) {
+        if (isSettled) {
             await prisma.audit_logs.create({
                 data: {
                     restaurant_id: req.restaurantId!,
-                    action_type: 'ORDER_DELETED',
+                    action_type: 'ORDER_DELETE_BLOCKED',
                     entity_type: 'ORDER',
                     entity_id: id,
                     staff_id: req.staffId,
                     details: {
                         order_number: order.order_number,
                         role: req.role,
-                        previous_status: order.status,
                         payment_status: order.payment_status,
-                        total: Number(order.total)
+                        settled: isSettled,
+                        reason: 'ORDER_SETTLED_USE_REFUND_FLOW'
                     }
                 }
             });
-            io.to(`restaurant:${req.restaurantId}`).emit('db_change', { table: 'orders', eventType: 'DELETE', id });
-            // If it was a DINE_IN order, also notify about table change
-            if (order.type === 'DINE_IN' && order.table_id) {
-                io.to(`restaurant:${req.restaurantId}`).emit('db_change', { table: 'tables', eventType: 'UPDATE', id: order.table_id, data: { status: 'AVAILABLE', active_order_id: null } });
-            }
-            res.json({ success: true });
-        } else {
-            res.status(404).json({ error: 'Order not found' });
+            return res.status(409).json({ error: 'Cannot delete: order is already settled', code: 'ORDER_SETTLED' });
         }
+
+        // [M018-F01] Accounting reversal before deletion: reverse any posted
+        // journal entries and ledger lines for this order inside the same
+        // transaction so we never leave orphaned unbalanced ledger entries.
+        const reversalSummary = await prisma.$transaction(async (tx) => {
+            // Reverse double-entry journals (ORDER_SALE, etc.) posted for this order.
+            const reversedJournals = await journalEntryService.reverseJournalByReference('ORDER_SALE', id, req.staffId!, tx);
+
+            // Reverse single-entry ledger lines referencing this order.
+            const ledgers = await tx.ledger_entries.findMany({
+                where: {
+                    reference_type: { in: ['ORDER', 'SETTLEMENT'] },
+                    reference_id: id
+                }
+            });
+            for (const l of ledgers) {
+                await tx.ledger_entries.create({
+                    data: {
+                        restaurant_id: l.restaurant_id,
+                        account_id: l.account_id,
+                        transaction_type: l.transaction_type === 'DEBIT' ? 'CREDIT' : 'DEBIT',
+                        amount: l.amount,
+                        reference_type: 'VOID_ORDER',
+                        reference_id: id,
+                        description: `VOID REVERSAL: ${l.description}`,
+                        processed_by: req.staffId
+                    }
+                });
+            }
+
+            // 1. Rollback table status if it was DINE_IN
+            if (order.type === 'DINE_IN' && order.table_id) {
+                await tx.tables.update({
+                    where: { id: order.table_id },
+                    data: {
+                        status: 'AVAILABLE',
+                        active_order_id: null
+                    }
+                });
+            }
+
+            // 2. Delete dependent order records (FK constraints)
+            await tx.order_items.deleteMany({ where: { order_id: id } });
+            await tx.fire_batches.deleteMany({ where: { order_id: id } });
+            await tx.order_intelligence.deleteMany({ where: { order_id: id } });
+            await tx.dine_in_orders.deleteMany({ where: { order_id: id } });
+            await tx.takeaway_orders.deleteMany({ where: { order_id: id } });
+            await tx.delivery_orders.deleteMany({ where: { order_id: id } });
+            await tx.reservation_orders.deleteMany({ where: { order_id: id } });
+            await tx.transactions.deleteMany({ where: { order_id: id } });
+
+            // 3. Delete the order
+            await tx.orders.delete({ where: { id } });
+
+            return {
+                reversedJournals: reversedJournals.length,
+                reversedLedgers: ledgers.length
+            };
+        });
+
+        await prisma.audit_logs.create({
+            data: {
+                restaurant_id: req.restaurantId!,
+                action_type: 'ORDER_DELETED',
+                entity_type: 'ORDER',
+                entity_id: id,
+                staff_id: req.staffId,
+                details: {
+                    order_number: order.order_number,
+                    role: req.role,
+                    previous_status: order.status,
+                    payment_status: order.payment_status,
+                    total: Number(order.total),
+                    type: order.type,
+                    reversal_summary: {
+                        reversed_journals: reversalSummary.reversedJournals,
+                        reversed_ledgers: reversalSummary.reversedLedgers
+                    }
+                }
+            }
+        });
+        io.to(`restaurant:${req.restaurantId}`).emit('db_change', { table: 'orders', eventType: 'DELETE', id });
+        // If it was a DINE_IN order, also notify about table change
+        if (order.type === 'DINE_IN' && order.table_id) {
+            io.to(`restaurant:${req.restaurantId}`).emit('db_change', { table: 'tables', eventType: 'UPDATE', id: order.table_id, data: { status: 'AVAILABLE', active_order_id: null } });
+        }
+        res.json({ success: true });
     } catch (e: any) {
         console.error("DELETE /api/orders error:", e);
         res.status(500).json({ error: e.message });
