@@ -21,7 +21,7 @@ import { BusinessProfilePanel } from './config/BusinessProfilePanel';
 import { ReceiptSetupPanel } from './config/ReceiptSetupPanel';
 import { SetupWizard } from './config/SetupWizard';
 import { InvoiceTemplatesPanel } from './config/InvoiceTemplatesPanel';
-import { DeviceManagementView } from './DeviceManagementView';
+import { TrustedTerminalsPanel } from './TrustedTerminalsPanel';
 import { QRCodePairing } from './QRCodePairing';
 
 import { MenuView } from '../../operations/menu/MenuView';
@@ -110,7 +110,7 @@ export const SettingsView: React.FC = () => {
         { id: 'reports', label: 'Financial Reports', icon: Calculator, hidden: !isManagerOrAdmin },
         { id: 'invoice-templates', label: 'Invoice Templates', icon: FileType, hidden: !isManagerOrAdmin },
         { id: 'pairing', label: 'Device Pairing', icon: QrCode },
-        { id: 'devices', label: 'Device Management', icon: Cpu, hidden: !isManagerOrAdmin },
+        { id: 'devices', label: 'Trusted Terminals', icon: Cpu, hidden: !isManagerOrAdmin },
       ]
     },
     {
@@ -278,7 +278,7 @@ export const SettingsView: React.FC = () => {
             { activePanel === 'audit-log' && <div className="h-[80vh] border border-slate-800 rounded-2xl overflow-hidden"><ActivityLog /></div> }
             { activePanel === 'modules' && <FeaturesPanel /> }
             { activePanel === 'system-update' && <SystemUpdatePanel /> }
-            { activePanel === 'devices' && <div className="h-[80vh] bg-slate-950/20 border border-slate-800 rounded-2xl overflow-hidden"><DeviceManagementView /></div> }
+            { activePanel === 'devices' && <div className="h-[80vh] bg-slate-950/20 border border-slate-800 rounded-2xl overflow-hidden"><TrustedTerminalsPanel /></div> }
             { activePanel === 'pairing' && <div className="h-[80vh] bg-slate-950/20 border border-slate-800 rounded-2xl overflow-hidden"><QRCodePairing /></div> }
 
           </div>

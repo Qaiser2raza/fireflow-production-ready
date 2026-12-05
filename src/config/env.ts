@@ -53,6 +53,8 @@ const envSchema = z.object({
   ENABLE_AUDIT_LOGS: z.enum(['true', 'false']).default('true'),
   ENFORCE_RLS: z.enum(['true', 'false']).default('true'),
   ENABLE_MULTI_TENANCY: z.enum(['true', 'false']).default('false'),
+  ENABLE_PUBLIC_SIGNUP: z.enum(['true', 'false']).default('false'),
+  FIREFLOW_DEPLOYMENT_MODE: z.enum(['cloud', 'local']).default('cloud'),
 
   // ==========================================
   // LOGGING & MONITORING
@@ -260,6 +262,8 @@ export const isCloudEnabled = () => {
 
 export const isAuditLogsEnabled = () => config.ENABLE_AUDIT_LOGS === 'true';
 export const isRLSEnabled = () => config.ENFORCE_RLS === 'true';
+export const isPublicSignupEnabled = () => (process.env.ENABLE_PUBLIC_SIGNUP ?? config.ENABLE_PUBLIC_SIGNUP) === 'true';
+export const isCloudDeploymentMode = () => (process.env.FIREFLOW_DEPLOYMENT_MODE ?? config.FIREFLOW_DEPLOYMENT_MODE) !== 'local';
 
 export const getJWTExpiry = (): number => parseInt(config.JWT_EXPIRY, 10);
 export const getJWTRefreshExpiry = (): number => parseInt(config.JWT_REFRESH_EXPIRY, 10);

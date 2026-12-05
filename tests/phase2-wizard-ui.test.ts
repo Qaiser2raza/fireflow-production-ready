@@ -11,6 +11,7 @@ import 'dotenv/config';
 import { ACTIVE } from './helpers/tenantFixtures';
 import bcrypt from 'bcrypt';
 import { PrismaClient } from '@prisma/client';
+import { enrollStaffDevice, loginStaffWithPin, prepareStaffAuthFixture, type StaffAuthFixture } from './helpers/staffAuthFixtures';
 
 const prisma = new PrismaClient();
 const BASE = 'http://localhost:3001';
@@ -54,9 +55,16 @@ async function main() {
     const ts = Date.now();
     const rVault = await prisma.restaurants.create({ data: { name: `P2W_VAULT_${ts}`, slug: `p2w-vault-${ts}`, subscription_status: ACTIVE } });
     const sa = await prisma.staff.create({ data: { restaurant_id: rVault.id, name: 'SuperW', role: 'SUPER_ADMIN', pin: '', hashed_pin: await bcrypt.hash('121212', 10), status: 'active' } });
-
-    const login = async (pin: string, rid: string, name?: string) =>
-        j('POST', '/api/auth/login', { pin, restaurant_id: rid, ...(name ? { staff_name: name } : {}) });
+    const authByName = new Map<string, StaffAuthFixture>();
+    const superAuth = await prepareStaffAuthFixture(prisma, sa.id);
+    authByName.set(sa.name, superAuth);
+    await enrollStaffDevice(`${BASE}/api/auth/login`, superAuth);
+    const login = async (pin: string, _rid: string, name?: string) => {
+        const auth = name ? authByName.get(name) : undefined;
+        if (!auth) throw new Error(`Missing auth fixture for ${name || 'staff'}`);
+        const result = await loginStaffWithPin(`${BASE}/api/auth/login`, auth, pin);
+        return { status: result.status, data: result.body };
+    };
 
     try {
         const superTok: string = (await login('121212', rVault.id, 'SuperW')).data?.tokens?.access_token;
@@ -67,11 +75,17 @@ async function main() {
             data: {
                 restaurant_id: rLegacy.id, name: 'Expired Wizard Holder', role: 'CASHIER', pin: '',
                 hashed_pin: await bcrypt.hash('555555', 10), status: 'active',
+                must_change_pin: true,
                 pin_expires_at: new Date(Date.now() - 60_000)
             }
         });
+        const expiredAuth = await prepareStaffAuthFixture(prisma, expiredStaff.id);
+        authByName.set(expiredStaff.name, expiredAuth);
+        await enrollStaffDevice(`${BASE}/api/auth/login`, expiredAuth);
         const expiredAttempt = await login('555555', rLegacy.id, 'Expired Wizard Holder');
-        assert('Login surfaces PIN_EXPIRED code for LoginView messaging', expiredAttempt.status === 403 && expiredAttempt.data?.code === 'PIN_EXPIRED');
+        assert('Login surfaces PIN_EXPIRED code for LoginView messaging',
+            expiredAttempt.status === 403 && expiredAttempt.data?.error === 'PIN_EXPIRED'
+                && expiredAttempt.data?.code === 'PIN_EXPIRED' && !expiredAttempt.data?.tokens);
 
         // Provision fresh tenant through the same route Vault UI uses
         const prov = await j('POST', '/api/super-admin/restaurants/provision', {
@@ -81,6 +95,9 @@ async function main() {
         assert('Provision 201 (Vault flow)', prov.status === 201);
         const rid: string = prov.data.restaurant.id;
         const issuedPin: string = prov.data.ownerStaff.temporary_pin;
+        const ownerAuth = await prepareStaffAuthFixture(prisma, prov.data.ownerStaff.id);
+        authByName.set('UI Owner', ownerAuth);
+        await enrollStaffDevice(`${BASE}/api/auth/login`, ownerAuth);
 
         const firstLogin = await login(issuedPin, rid, 'UI Owner');
         assert('Login exposes must_change_pin', firstLogin.data?.staff?.must_change_pin === true);

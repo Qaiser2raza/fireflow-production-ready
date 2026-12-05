@@ -2,6 +2,7 @@ import 'dotenv/config';
 import { ACTIVE } from './helpers/tenantFixtures';
 import { PrismaClient } from '@prisma/client';
 import bcrypt from 'bcrypt';
+import { enrollStaffDevice, loginStaffWithPin, prepareStaffAuthFixture } from './helpers/staffAuthFixtures';
 
 // M020 — M018 F-02 refund flow for settled orders (EVIDENCE per approved
 // design rev2, docs/work-in-progress/REFUND_FLOW_DESIGN.md §18 closure
@@ -38,14 +39,12 @@ async function makeStaff(restaurantId: string, name: string, role: string, pin: 
             status: 'active',
         },
     });
-    const res = await fetch(`${BASE}/auth/login`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email, password: STAFF_PASSWORD }),
-    });
-    const data: any = await res.json();
-    if (res.status !== 200) throw new Error(`login failed for ${name}: ${JSON.stringify(data)}`);
-    const token = data.tokens?.access_token || data.accessToken;
-    return { staff, token };
+    const auth = await prepareStaffAuthFixture(prisma, staff.id);
+    const loginUrl = `${BASE}/auth/login`;
+    await enrollStaffDevice(loginUrl, auth);
+    const login = await loginStaffWithPin(loginUrl, auth, pin);
+    if (login.status !== 200) throw new Error(`PIN login failed for ${name}: ${login.body?.code || login.body?.error || 'unexpected response'}`);
+    return { staff, token: login.body.tokens.access_token };
 }
 
 async function seedCOA(restaurantId: string) {

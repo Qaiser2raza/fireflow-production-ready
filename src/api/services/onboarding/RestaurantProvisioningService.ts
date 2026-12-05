@@ -8,7 +8,7 @@ import { EmailTemplateService } from '../email/EmailTemplateService';
 import { EmailDeliveryService } from '../email/EmailDeliveryService';
 import { getEmailAdapter } from '../email/EmailAdapterFactory';
 import { BCRYPT_COST } from '../../controllers/AuthController';
-import { getTrialDays } from '../tenant/getTenantAccess';
+import { getTrialDays, TRIAL_DAYS } from '../tenant/getTenantAccess';
 import { prisma } from '../../../shared/lib/prisma';
 
 /** Owner-chosen password minimum length (matches the signup form rules). */
@@ -69,37 +69,43 @@ export class RestaurantProvisioningService {
     address?: string;
     city?: string;
     subscriptionPlan?: 'BASIC' | 'STANDARD' | 'PREMIUM' | 'ENTERPRISE';
-    subscriptionStatus?: SubscriptionStatus;
+    subscriptionStatus?: SubscriptionStatus | string;
     ownerName: string;
     ownerEmail: string;
     ownerPhone?: string;
     actorId?: string;
     /**
-     * Owner-chosen password (self-service signup). When provided, the same
-     * transaction also creates the `users` + `memberships` identity rows.
-     * Credentials live on `users` only; login resolves the tenant through
-     * `memberships` and `user_sessions`. Provisioning paths that do not
-     * collect a password (super admin vault, demo tenant) keep their PIN-only
-     * behaviour.
+     * Owner-chosen password (self-service signup or Super Admin provisioning).
+     * When provided, the same transaction also creates the `users` +
+     * `memberships` identity rows. Credentials live on `users` only; login
+     * resolves the tenant through `memberships` and `user_sessions`.
      */
     ownerPassword?: string;
+    /**
+     * Set true only for Super Admin provisioning with an explicit password so
+     * the vetted owner can sign in immediately without waiting for email link.
+     */
+    verifyOwnerEmail?: boolean;
   }): Promise<ProvisioningResult> {
     const normalizedEmail = platformAuthService.normalizeEmail(data.ownerEmail);
     const slug = data.slug || this.generateSlug(data.name);
     const subscriptionPlan = data.subscriptionPlan || 'BASIC';
-    // Task 04: the restaurants row is the single source of truth for status. An
-    // unrecognized value from an untyped caller (e.g. a request body) can never be
-    // written; a new tenant always starts in TRIAL.
+    // Task 04 / Mission 009: normalize incoming status casing so 'active' and
+    // 'ACTIVE' resolve identically; unrecognized values fall back to TRIAL.
+    const rawStatus = typeof data.subscriptionStatus === 'string'
+      ? data.subscriptionStatus.trim().toUpperCase()
+      : undefined;
     const subscriptionStatus =
-      data.subscriptionStatus && Object.values(SubscriptionStatus).includes(data.subscriptionStatus)
-        ? data.subscriptionStatus
+      rawStatus && Object.values(SubscriptionStatus).includes(rawStatus as SubscriptionStatus)
+        ? (rawStatus as SubscriptionStatus)
         : SubscriptionStatus.TRIAL;
     const now = new Date();
     const pinExpiresAt = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
 
-    // 14-day trial by default. Access is derived from this date on read.
+    // Standardized 14-day default trial (TRIAL_DAYS = 14 unless overridden).
+    const trialDays = getTrialDays() || TRIAL_DAYS;
     const trialEndsAt = new Date(now);
-    trialEndsAt.setDate(trialEndsAt.getDate() + getTrialDays());
+    trialEndsAt.setDate(trialEndsAt.getDate() + trialDays);
 
     const subscriptionExpiresAt = new Date(now);
     subscriptionExpiresAt.setMonth(subscriptionExpiresAt.getMonth() + 1);
@@ -149,6 +155,7 @@ export class RestaurantProvisioningService {
           },
         });
 
+        const verifyImmediately = Boolean(ownsIdentity && data.verifyOwnerEmail);
         const ownerStaff = await tx.staff.create({
           data: {
             restaurant_id: restaurant.id,
@@ -158,6 +165,7 @@ export class RestaurantProvisioningService {
             hashed_pin: ownerPinHash,
             must_change_pin: true,
             pin_expires_at: pinExpiresAt,
+            is_email_verified: verifyImmediately,
             status: 'active',
             created_at: now,
           },
@@ -179,7 +187,7 @@ export class RestaurantProvisioningService {
               email: normalizedEmail,
               password_hash: ownerPasswordHash as string,
               name: data.ownerName,
-              email_verified_at: null,
+              email_verified_at: verifyImmediately ? now : null,
               is_active: true,
             },
           });

@@ -11,6 +11,7 @@ import 'dotenv/config';
 import { ACTIVE } from './helpers/tenantFixtures';
 import bcrypt from 'bcrypt';
 import { PrismaClient } from '@prisma/client';
+import { enrollStaffDevice, loginStaffWithPin, prepareStaffAuthFixture } from './helpers/staffAuthFixtures';
 
 const prisma = new PrismaClient();
 const BASE = 'http://localhost:3001';
@@ -61,8 +62,19 @@ async function main() {
     const sa = await prisma.staff.create({ data: { restaurant_id: rVault.id, name: 'SuperC', role: 'SUPER_ADMIN', pin: '', hashed_pin: await bcrypt.hash('121212', 10), status: 'active' } });
     const mgr = await prisma.staff.create({ data: { restaurant_id: rMgr.id, name: 'MgrC', role: 'MANAGER', pin: '', hashed_pin: await bcrypt.hash('333444', 10), status: 'active' } });
 
-    const login = async (pin: string, rid: string, name: string) =>
-        (await j('POST', '/api/auth/login', { pin, restaurant_id: rid, staff_name: name })).data?.tokens?.access_token as string;
+    const authByName = new Map<string, Awaited<ReturnType<typeof prepareStaffAuthFixture>>>();
+    for (const staff of [sa, mgr]) {
+        const auth = await prepareStaffAuthFixture(prisma, staff.id);
+        authByName.set(staff.name, auth);
+        await enrollStaffDevice(`${BASE}/api/auth/login`, auth);
+    }
+    const login = async (pin: string, _rid: string, name: string) => {
+        const auth = authByName.get(name);
+        if (!auth) throw new Error(`Missing auth fixture for ${name}`);
+        const result = await loginStaffWithPin(`${BASE}/api/auth/login`, auth, pin);
+        if (result.status !== 200) throw new Error(`Trusted PIN fixture login failed (${result.status}): ${result.body?.code || result.body?.error || 'unexpected response'}`);
+        return result.body.tokens.access_token as string;
+    };
     const superTok = await login('121212', rVault.id, 'SuperC');
     const mgrTok = await login('333444', rMgr.id, 'MgrC');
 

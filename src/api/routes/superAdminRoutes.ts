@@ -237,7 +237,8 @@ router.post('/restaurants/provision', requireRole('SUPER_ADMIN'), async (req, re
     try {
         const { name, slug, phone, address, city,
                 subscription_plan: subscriptionPlan, subscription_status: subscriptionStatus,
-                owner_name: ownerName, owner_email: ownerEmail, owner_phone: ownerPhone } = req.body;
+                owner_name: ownerName, owner_email: ownerEmail, owner_phone: ownerPhone,
+                owner_password: ownerPassword } = req.body;
 
         if (!name || !ownerName || !ownerEmail) {
             return res.status(400).json({ error: 'name, owner_name and owner_email are required' });
@@ -246,16 +247,25 @@ router.post('/restaurants/provision', requireRole('SUPER_ADMIN'), async (req, re
             return res.status(400).json({ error: 'slug must be lowercase letters/digits separated by single hyphens' });
         }
 
-        const { restaurantProvisioningService } = await import('../services/onboarding/RestaurantProvisioningService');
+        const normalizedStatus = typeof subscriptionStatus === 'string'
+            ? subscriptionStatus.trim().toUpperCase()
+            : undefined;
+        const hasOwnerPassword = ownerPassword !== undefined && ownerPassword !== null && ownerPassword !== '';
+
+        const { restaurantProvisioningService, DUPLICATE_OWNER_EMAIL_CODE } = await import('../services/onboarding/RestaurantProvisioningService');
         const result = await restaurantProvisioningService.provisionRestaurant({
             name, slug, phone, address, city,
-            subscriptionPlan, subscriptionStatus,
+            subscriptionPlan,
+            subscriptionStatus: normalizedStatus,
             ownerName, ownerEmail, ownerPhone,
+            ownerPassword: hasOwnerPassword ? ownerPassword : undefined,
+            verifyOwnerEmail: hasOwnerPassword,
             actorId: req.staffId ? String(req.staffId) : 'SYSTEM',
         });
 
         if (!result.success) {
-            return res.status(400).json({ error: result.error || 'Provisioning failed' });
+            const status = result.errorCode === DUPLICATE_OWNER_EMAIL_CODE ? 409 : 400;
+            return res.status(status).json({ error: result.error || 'Provisioning failed', code: result.errorCode });
         }
 
         res.status(201).json({
@@ -269,6 +279,13 @@ router.post('/restaurants/provision', requireRole('SUPER_ADMIN'), async (req, re
                 // One-time secret for the handover sheet:
                 temporary_pin: result.ownerStaff.temporary_pin,
             },
+            ...(hasOwnerPassword ? {
+                ownerAccount: {
+                    email: String(ownerEmail).trim().toLowerCase(),
+                    role: 'OWNER',
+                    login_url: '/#/login',
+                },
+            } : {}),
             owner_invite_id: result.ownerInviteId,
         });
     } catch (err: any) {

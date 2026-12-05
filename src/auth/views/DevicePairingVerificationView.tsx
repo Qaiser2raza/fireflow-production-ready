@@ -13,7 +13,7 @@ import { Button } from '../../shared/ui/Button';
 import { Input } from '../../shared/ui/Input';
 import { Card } from '../../shared/ui/Card';
 import { Badge } from '../../shared/ui/Badge';
-import { getDeviceFingerprint } from '../../shared/lib/deviceFingerprint';
+import { getTrustedDeviceFingerprint } from '../../shared/lib/deviceFingerprint';
 
 
 interface DeviceFingerprint {
@@ -46,12 +46,12 @@ interface DevicePairingVerificationViewProps {
  * Hash formula: SHA256(userAgent + screen dimensions + timezone)
  * Client-side uses simple hash (non-cryptographic but consistent)
  */
-function generateDeviceFingerprint(): DeviceFingerprint {
+async function generateDeviceFingerprint(): Promise<DeviceFingerprint> {
     const userAgent = navigator.userAgent;
     const screenWidth = window.screen.width;
     const screenHeight = window.screen.height;
     const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-    const hash = getDeviceFingerprint();
+    const hash = (await getTrustedDeviceFingerprint()) || 'unavailable';
 
     return {
         userAgent,
@@ -170,10 +170,6 @@ export const DevicePairingVerificationView: React.FC<DevicePairingVerificationVi
 
     // Initialize device fingerprint on mount
     useEffect(() => {
-        const fp = generateDeviceFingerprint();
-        setDeviceFingerprint(fp);
-
-        // Detect platform
         const ua = navigator.userAgent.toLowerCase();
         let detectedPlatform = 'unknown';
         if (ua.includes('win')) detectedPlatform = 'win32';
@@ -183,10 +179,8 @@ export const DevicePairingVerificationView: React.FC<DevicePairingVerificationVi
         else if (ua.includes('iphone') || ua.includes('ipad')) detectedPlatform = 'ios';
 
         setPlatform(detectedPlatform);
-
-        // Generate default device name based on platform + screen size
-        const devName = `${detectedPlatform}-${fp.screenWidth}x${fp.screenHeight}`;
-        setDeviceName(devName);
+        setDeviceName(`${detectedPlatform}-${window.screen.width}x${window.screen.height}`);
+        generateDeviceFingerprint().then(setDeviceFingerprint).catch(() => {});
     }, []);
 
     // Cleanup camera + polling on unmount

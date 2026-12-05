@@ -38,13 +38,20 @@ export const SubscriptionGuard: React.FC<{ children: React.ReactNode }> = ({ chi
   const [activationError, setActivationError] = useState<string | null>(null);
   const [activationSuccess, setActivationSuccess] = useState(false);
   
+  const authHeaders = (): Record<string, string> => {
+    const token = typeof window !== 'undefined' ? localStorage.getItem('accessToken') : null;
+    return token ? { Authorization: `Bearer ${token}` } : {};
+  };
+
   const validateLicense = async () => {
     try {
-      const res = await fetch(`${typeof window !== 'undefined' ? window.location.origin + '/api' : 'http://localhost:3001/api'}/licensing/status`);
+      const res = await fetch(`${typeof window !== 'undefined' ? window.location.origin + '/api' : 'http://localhost:3001/api'}/licensing/status`, {
+        headers: authHeaders(),
+      });
       const result = await res.json();
       
       setLicenseInfo({
-        status: result.status || 'unlicensed',
+        status: result.status || (result.cloudMode || result.testModeSkip ? 'active' : 'unlicensed'),
         daysRemaining: result.daysRemaining || 0,
         error: result.error || null,
         plan: result.plan || 'BASIC',
@@ -93,11 +100,18 @@ export const SubscriptionGuard: React.FC<{ children: React.ReactNode }> = ({ chi
     }
 
     const validateSubscription = async () => {
-      // ── Step 1: Query LOCAL cryptographic license first (works 100% offline) ──
+      // ── Step 1: Query backend status (cloud mode uses PostgreSQL restaurants; local mode uses license.lic) ──
       try {
-        const localRes = await fetch('/api/licensing/status', { signal: AbortSignal.timeout(2000) });
+        const localRes = await fetch('/api/licensing/status', {
+          headers: authHeaders(),
+          signal: AbortSignal.timeout(2000),
+        });
         if (localRes.ok) {
           const localData = await localRes.json();
+          if (localData.cloudMode || localData.testModeSkip) {
+            await validateLicense();
+            return; // Cloud / test mode relies on PostgreSQL subscription state, never license.lic
+          }
           if (localData.status === 'active') {
             await validateLicense();
             return; // ✅ Local license valid — no cloud call needed

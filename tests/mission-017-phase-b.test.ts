@@ -2,6 +2,7 @@ import 'dotenv/config';
 import { ACTIVE } from './helpers/tenantFixtures';
 import { PrismaClient } from '@prisma/client';
 import bcrypt from 'bcrypt';
+import { enrollStaffDevice, loginStaffWithPin, prepareStaffAuthFixture } from './helpers/staffAuthFixtures';
 
 // M017 Phase B — payment unification evidence (EVIDENCE, NOT AUTHORITY).
 // Proves the strangler contract from the decision memo:
@@ -57,19 +58,17 @@ async function makeTenant(name: string, ts: number) {
             status: 'active',
         },
     });
+    const auth = await prepareStaffAuthFixture(prisma, staff.id);
     const session = await prisma.cashier_sessions.create({
         data: { restaurant_id: restaurant.id, opened_by: staff.id, status: 'OPEN', opening_float: 0 },
     });
-    const loginRes = await fetch(`${BASE}/auth/login`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ pin, restaurant_id: restaurant.id, staff_name: staffName }),
-    });
-    const loginData: any = await loginRes.json();
-    if (loginRes.status !== 200 || !loginData?.tokens?.access_token) {
-        throw new Error(`fixture login failed (${loginRes.status})`);
+    const loginUrl = `${BASE}/auth/login`;
+    await enrollStaffDevice(loginUrl, auth);
+    const loginResult = await loginStaffWithPin(loginUrl, auth, pin);
+    if (loginResult.status !== 200 || !loginResult.body?.tokens?.access_token) {
+        throw new Error(`fixture PIN login failed (${loginResult.status}): ${loginResult.body?.code || loginResult.body?.error || 'unexpected response'}`);
     }
-    return { restaurant, staff, session, token: loginData.tokens.access_token };
+    return { restaurant, staff, session, token: loginResult.body.tokens.access_token };
 }
 
 async function main() {

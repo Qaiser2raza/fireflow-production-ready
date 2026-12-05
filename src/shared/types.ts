@@ -719,6 +719,7 @@ export interface AppContextType {
     setOrderToEdit: (order: Order | null) => void;
     login: (credentials: { email: string; password?: string; pin?: string; device_fingerprint?: string; device_name?: string; selection_token?: string; restaurant_id?: string }) => Promise<LoginResult>;
     logout: () => void;
+    completeLogin?: (data: any) => boolean;
     addNotification: (type: 'success' | 'error' | 'info' | 'warning', msg: string, action?: { label: string, onClick: () => void }) => void;
     removeNotification: (id: string) => void;
     fetchInitialData: (userOverride?: any, restaurantIdOverride?: string) => Promise<void>;
@@ -765,6 +766,10 @@ export interface AppContextType {
     // New Entities & Props
     connectionStatus: 'connected' | 'reconnecting' | 'disconnected';
     lastSyncAt?: Date;
+    offlineQueueStats: { pending: number; syncing: number; failed: number; total: number };
+    setOfflineQueueStats: React.Dispatch<React.SetStateAction<{ pending: number; syncing: number; failed: number; total: number }>>;
+    retryAndFlush: () => Promise<void>;
+    isFlushActive: () => boolean;
     customers: Customer[];
     suppliers: Supplier[];
 

@@ -300,6 +300,8 @@ async function main() {
             await prisma.outbox.deleteMany({ where: { restaurant_id: rid } });
             await prisma.transactions.deleteMany({ where: { restaurant_id: rid } });
             await prisma.cashier_sessions.deleteMany({ where: { restaurant_id: rid } });
+            await prisma.payment_attempts.deleteMany({ where: { restaurant_id: rid } });
+            await prisma.payments.deleteMany({ where: { restaurant_id: rid } });
             await prisma.orders.deleteMany({ where: { restaurant_id: rid } });
             await prisma.menu_items.deleteMany({ where: { restaurant_id: rid } });
             await prisma.menu_categories.deleteMany({ where: { restaurant_id: rid } });
@@ -307,6 +309,12 @@ async function main() {
             await prisma.chart_of_accounts.deleteMany({ where: { restaurant_id: rid } });
             await prisma.staff.deleteMany({ where: { restaurant_id: rid } });
             await prisma.restaurants.delete({ where: { id: rid } });
+            const remainingPayments = await prisma.payments.count({ where: { restaurant_id: rid } });
+            const remainingAttempts = await prisma.payment_attempts.count({ where: { restaurant_id: rid } });
+            const remainingOrders = await prisma.orders.count({ where: { restaurant_id: rid } });
+            assert('cleanup removed payment attempts before payments', remainingAttempts === 0, '0', String(remainingAttempts));
+            assert('cleanup removed payments before orders', remainingPayments === 0, '0', String(remainingPayments));
+            assert('cleanup deleted orders after payment references were removed', remainingOrders === 0, '0', String(remainingOrders));
         } catch (e: any) {
             console.log('cleanup warning:', e.message);
         }
