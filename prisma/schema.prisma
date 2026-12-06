@@ -660,6 +660,13 @@ model registered_devices {
    updated_at            DateTime       @default(now()) @db.Timestamp(6)
    expires_at            DateTime?
   station_id         String?        @db.Uuid
+   // Task 07b: Device governance fields.
+   device_type          DeviceType?
+   device_mode          DeviceMode     @default(SHARED_TERMINAL)
+   user_id              String?        @db.Uuid
+   pairing_code         String?        @db.VarChar(20)
+   last_ip              String?        @db.VarChar(45)
+   last_seen_at         DateTime?      @db.Timestamp(6)
   pairing_codes      pairing_codes? @relation(fields: [pairing_code_id], references: [id])
   restaurants        restaurants    @relation(fields: [restaurant_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
   staff              staff          @relation(fields: [staff_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
@@ -834,6 +841,27 @@ enum DeviceStatus {
   REVOKED
 }
 
+// Task 07b: Device type and mode for registered_devices.
+enum DeviceType {
+  DESKTOP
+  TABLET
+  MOBILE
+}
+
+enum DeviceMode {
+  SHARED_TERMINAL
+  PERSONAL_DEVICE
+}
+
+// Task 07b: Invite lifecycle status for restaurant_invites.
+enum InviteStatus {
+  PENDING
+  SUBMITTED
+  APPROVED
+  EXPIRED
+  REVOKED
+}
+
 model restaurants {
   id                      String                   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   name                    String
@@ -869,6 +897,10 @@ model restaurants {
   trial_ends_at           DateTime?                @db.Timestamp(6)
   day_start               String                   @default("11:00") @db.VarChar(5)
   day_end                 String                   @default("01:00") @db.VarChar(5)
+  // Task 07b: Approval status for invite-created restaurants. Existing tenants
+  // stay APPROVED (default); new invite-submitted tenants start PENDING_APPROVAL.
+  approval_status         String                   @default("APPROVED") @db.VarChar(30)
+  max_devices             Int                      @default(5)
   approval_logs           approval_logs[]
   audit_logs              audit_logs[]
   cashier_sessions        cashier_sessions[]
@@ -923,6 +955,7 @@ model restaurants {
   user_sessions           user_sessions[]
   outbox                  outbox[]
   subscription_events     subscription_events[]
+  restaurant_invites      restaurant_invites[]
 
   @@index([slug])
   @@index([subscription_status])
@@ -1033,6 +1066,10 @@ model staff {
   must_change_pin                                         Boolean              @default(false)
   pin_expires_at                                          DateTime?
   previous_hashed_pin                                     String?
+  // Task 07b: OTP verification for invite-submitted owners.
+  otp_hash                                                String?              @db.VarChar(128)
+  otp_expires_at                                          DateTime?            @db.Timestamp(6)
+  otp_attempts                                            Int                  @default(0)
   is_email_verified                                       Boolean              @default(false)
   email                                                   String?              @db.VarChar(255)
   password_hash                                           String?              @db.VarChar(255)
@@ -1703,6 +1740,28 @@ model owner_invites {
 
   @@unique([restaurant_id, email])
   @@index([state])
+  @@index([restaurant_id])
+}
+
+// Task 07b: SaaS invite-link onboarding. Tokens are SHA-256 hashed and never
+// returned in plaintext after creation.
+model restaurant_invites {
+  id                 String     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  token_hash         String     @unique @db.VarChar(128)
+  restaurant_hint    String?    @db.VarChar(200)
+  owner_email_hint   String?    @db.VarChar(255)
+  status             InviteStatus @default(PENDING)
+  expires_at         DateTime   @db.Timestamp(6)
+  created_by         String     @db.VarChar(255)
+  restaurant_id      String?    @db.Uuid
+  submitted_device_id String?   @db.Uuid
+  created_at         DateTime   @default(now()) @db.Timestamp(6)
+
+  restaurants restaurants? @relation(fields: [restaurant_id], references: [id], onDelete: SetNull)
+
+  @@index([token_hash])
+  @@index([status])
+  @@index([expires_at])
   @@index([restaurant_id])
 }
 

@@ -42,6 +42,7 @@ import { toUTCRange } from '../shared/utils/dateUtils';
 import { jwtService } from './services/auth/JwtService';
 import { refreshTokenService } from './services/auth/RefreshTokenService';
 import { userSessionService } from './services/auth/UserSessionService';
+import { StaffDeviceService } from './services/auth/StaffDeviceService';
 import { resolveOwnerRefreshTarget, buildOwnerSessionPayload } from './services/auth/ownerSessionRefresh';
 import { authMiddleware, requireRole } from './middleware/authMiddleware';
 import { tenantAccessMiddleware } from './middleware/tenantAccessMiddleware';
@@ -72,7 +73,7 @@ import { FiscalHttpConnector } from './services/fiscal/connectors/FiscalHttpConn
 import { HmacAuth } from './services/fiscal/HmacAuth';
 import { FiscalDeliveryService } from './services/fiscal/FiscalDeliveryService';
 import fiscalConnectorRoutes from './routes/fiscalConnectorRoutes';
-import terminalRoutes from './routes/terminalRoutes';
+import terminalRoutes, { publicRouter } from './routes/terminalRoutes';
 
 
 const accounting = new AccountingService();
@@ -761,7 +762,261 @@ app.post('/api/auth/password-reset/request', authController.requestPasswordReset
 app.post('/api/auth/password-reset/complete', authController.resetPassword.bind(authController));
 app.get('/api/auth/staff/:staffId/devices', authMiddleware, tenantAccessMiddleware, authController.listDevices.bind(authController));
 app.delete('/api/auth/staff/:staffId/devices/:deviceId', authMiddleware, tenantAccessMiddleware, authController.revokeDevice.bind(authController));
+
+// ==========================================
+// PUBLIC INVITE ONBOARDING (Task 07b)
+// ==========================================
+
+/**
+ * GET /api/auth/invite/:token
+ * Public: validates an invite token (SHA-256 hashed) without revealing it.
+ */
+app.get('/api/auth/invite/:token', async (req, res) => {
+    try {
+        const { token } = req.params;
+        if (!token) {
+            return res.status(400).json({ error: 'Invite token is required' });
+        }
+        const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+
+        const invite = await prisma.restaurant_invites.findUnique({
+            where: { token_hash: tokenHash },
+            select: {
+                id: true, status: true, expires_at: true,
+                restaurant_hint: true, owner_email_hint: true
+            }
+        });
+
+        if (!invite) {
+            return res.status(404).json({ error: 'Invite not found', code: 'INVITE_NOT_FOUND' });
+        }
+        if (invite.status !== 'PENDING') {
+            return res.status(410).json({ error: 'Invite is no longer valid', code: 'INVITE_NOT_PENDING' });
+        }
+        if (invite.expires_at < new Date()) {
+            await prisma.restaurant_invites.update({
+                where: { id: invite.id },
+                data: { status: 'EXPIRED' }
+            });
+            return res.status(410).json({ error: 'Invite has expired', code: 'INVITE_EXPIRED' });
+        }
+
+        res.json({
+            valid: true,
+            restaurantHint: invite.restaurant_hint,
+            ownerEmailHint: invite.owner_email_hint,
+            expiresAt: invite.expires_at.toISOString()
+        });
+    } catch (err: any) {
+        console.error('[AUTH] GET /invite/:token error:', err.message);
+        res.status(500).json({ error: 'Failed to validate invite' });
+    }
+});
+
+/**
+ * POST /api/auth/invite/:token/submit
+ * Public: submits owner self-setup data against a PENDING invite.
+ * Creates restaurant (PENDING_APPROVAL), OWNER staff (email_verified=false),
+ * and registered device (PENDING, SHARED_TERMINAL) inside a transaction.
+ */
+app.post('/api/auth/invite/:token/submit', async (req, res) => {
+    try {
+        const { token } = req.params;
+        const {
+            restaurantName, ownerName, ownerEmail, password,
+            deviceFingerprint, deviceName, deviceType
+        } = req.body || {};
+
+        if (!restaurantName || !ownerName || !ownerEmail || !password || !deviceFingerprint || !deviceName) {
+            return res.status(400).json({ error: 'restaurantName, ownerName, ownerEmail, password, deviceFingerprint, deviceName are required' });
+        }
+        if (!deviceType || !['DESKTOP', 'TABLET', 'MOBILE'].includes(deviceType)) {
+            return res.status(400).json({ error: 'deviceType must be DESKTOP, TABLET, or MOBILE' });
+        }
+        if (password.length < 8) {
+            return res.status(400).json({ error: 'Password must be at least 8 characters' });
+        }
+
+        const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+        const ipAddress = req.ip || 'unknown';
+        const pairingCode = 'FF-' + crypto.randomBytes(3).toString('hex').toUpperCase();
+
+        const invite = await prisma.restaurant_invites.findUnique({
+            where: { token_hash: tokenHash }
+        });
+
+        if (!invite) {
+            return res.status(404).json({ error: 'Invite not found', code: 'INVITE_NOT_FOUND' });
+        }
+        if (invite.status !== 'PENDING') {
+            return res.status(410).json({ error: 'Invite is no longer valid', code: 'INVITE_NOT_PENDING' });
+        }
+        if (invite.expires_at < new Date()) {
+            await prisma.restaurant_invites.update({
+                where: { id: invite.id },
+                data: { status: 'EXPIRED' }
+            });
+            return res.status(410).json({ error: 'Invite has expired', code: 'INVITE_EXPIRED' });
+        }
+
+        const passwordHash = await bcrypt.hash(password, 12);
+        const slug = restaurantName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+
+        const result = await prisma.$transaction(async (tx) => {
+            // Mark invite SUBMITTED
+            await tx.restaurant_invites.update({
+                where: { id: invite.id },
+                data: { status: 'SUBMITTED' }
+            });
+
+            // Create restaurant
+            const restaurant = await tx.restaurants.create({
+                data: {
+                    name: restaurantName,
+                    slug: slug || undefined,
+                    approval_status: 'PENDING_APPROVAL',
+                    subscription_status: 'TRIAL',
+                    subscription_plan: 'BASIC',
+                    max_devices: 1,
+                    currency: 'PKR',
+                    timezone: 'Asia/Karachi'
+                }
+            });
+
+            // Create OWNER staff
+            const ownerStaff = await tx.staff.create({
+                data: {
+                    restaurant_id: restaurant.id,
+                    name: ownerName,
+                    role: 'OWNER',
+                    pin: '',
+                    hashed_pin: passwordHash,
+                    email: ownerEmail.toLowerCase().trim(),
+                    is_email_verified: false,
+                    status: 'active'
+                }
+            });
+
+            // Register device
+            const device = await tx.registered_devices.create({
+                data: {
+                    restaurant_id: restaurant.id,
+                    staff_id: ownerStaff.id,
+                    device_name: deviceName,
+                    device_fingerprint: deviceFingerprint,
+                    device_type: deviceType,
+                    device_mode: 'SHARED_TERMINAL',
+                    user_id: ownerStaff.id,
+                    device_status: 'PENDING',
+                    device_external_id: crypto.randomBytes(16).toString('hex'),
+                    pairing_code: pairingCode,
+                    last_ip: ipAddress,
+                    last_seen_at: new Date()
+                }
+            });
+
+            // Link invite to restaurant + device
+            await tx.restaurant_invites.update({
+                where: { id: invite.id },
+                data: {
+                    restaurant_id: restaurant.id,
+                    submitted_device_id: device.id
+                }
+            });
+
+            await tx.audit_logs.create({
+                data: {
+                    restaurant_id: restaurant.id,
+                    staff_id: ownerStaff.id,
+                    action_type: 'INVITE_SUBMITTED',
+                    entity_type: 'RESTAURANT_INVITE',
+                    entity_id: invite.id,
+                    details: {
+                        restaurant_name: restaurantName,
+                        owner_email: ownerEmail,
+                        device_name: deviceName,
+                        device_type: deviceType,
+                        pairing_code: pairingCode
+                    },
+                    performed_by_role: 'OWNER'
+                }
+            });
+
+            return { restaurant, ownerStaff, device };
+        });
+
+        res.status(201).json({
+            status: 'PENDING_APPROVAL',
+            restaurantId: result.restaurant.id,
+            deviceId: result.device.id,
+            pairingCode: result.device.pairing_code
+        });
+    } catch (err: any) {
+        console.error('[AUTH] POST /invite/:token/submit error:', err.message);
+        res.status(500).json({ error: 'Failed to submit invite' });
+    }
+});
+
+/**
+ * GET /api/auth/device-status
+ * Public: polls device status by fingerprint + restaurantId (or deviceId).
+ * Used by the pending-device screen to wait until ACTIVE or REVOKED.
+ */
+app.get('/api/auth/device-status', async (req, res) => {
+    try {
+        const { deviceFingerprint, restaurantId, deviceId } = req.query;
+        if (!deviceFingerprint && !deviceId) {
+            return res.status(400).json({ error: 'deviceFingerprint or deviceId is required' });
+        }
+
+        let where: any = {};
+        if (deviceId) {
+            where.id = deviceId as string;
+        } else {
+            where.device_fingerprint = deviceFingerprint as string;
+            if (restaurantId) {
+                where.restaurant_id = restaurantId as string;
+            }
+        }
+
+        const device = await prisma.registered_devices.findFirst({
+            where,
+            select: {
+                id: true,
+                device_status: true,
+                device_mode: true,
+                device_name: true,
+                restaurant_id: true,
+                user_id: true,
+                pairing_code: true,
+                created_at: true,
+                updated_at: true
+            }
+        });
+
+        if (!device) {
+            return res.status(404).json({ error: 'Device not found', code: 'DEVICE_NOT_FOUND' });
+        }
+
+        res.json({
+            deviceId: device.id,
+            status: device.device_status,
+            deviceMode: device.device_mode,
+            deviceName: device.device_name,
+            restaurantId: device.restaurant_id,
+            userId: device.user_id,
+            pairingCode: device.pairing_code,
+            createdAt: device.created_at,
+            updatedAt: device.updated_at
+        });
+    } catch (err: any) {
+        console.error('[AUTH] GET /device-status error:', err.message);
+        res.status(500).json({ error: 'Failed to get device status' });
+    }
+});
+
 app.use('/api/terminals', terminalRoutes);
+app.use('/api/terminals', publicRouter);
 
 // --- PUBLIC SELF-SERVICE ONBOARDING (M034-D) ---
 
@@ -1570,6 +1825,46 @@ app.post('/api/auth/verify-pin', verifyPinLimiter, authMiddleware, tenantAccessM
         return res.status(401).json({ error: 'Invalid credentials' });
     }
 
+    // Task 07b: Device-bound PIN verification.
+    // When deviceFingerprint or ff_device cookie is provided (or cloud mode),
+    // verify the device is ACTIVE and belongs to this staff member (or is SHARED).
+    const verifyPinDeviceFingerprint = req.body.deviceFingerprint || req.cookies?.ff_device;
+    if (verifyPinDeviceFingerprint || isCloudDeploymentMode()) {
+        if (verifyPinDeviceFingerprint) {
+            const normalized = StaffDeviceService.normalize({ fingerprint: verifyPinDeviceFingerprint });
+            if (!normalized) {
+                return res.status(400).json({
+                    error: 'Invalid device fingerprint',
+                    code: 'INVALID_DEVICE_FINGERPRINT'
+                });
+            }
+            const deviceRecord = await prisma.registered_devices.findFirst({
+                where: {
+                    restaurant_id: restaurantId,
+                    device_fingerprint: normalized.fingerprint
+                }
+            });
+            if (!deviceRecord) {
+                return res.status(403).json({
+                    error: 'Device not registered for this restaurant.',
+                    code: 'DEVICE_NOT_ACTIVE'
+                });
+            }
+            if (deviceRecord.device_status !== 'ACTIVE') {
+                return res.status(403).json({
+                    error: 'Device is not active.',
+                    code: 'DEVICE_NOT_ACTIVE'
+                });
+            }
+            if (deviceRecord.device_mode === 'PERSONAL_DEVICE' && deviceRecord.user_id && deviceRecord.user_id !== req.staffId) {
+                return res.status(403).json({
+                    error: 'This device is assigned to another user.',
+                    code: 'DEVICE_PIN_MISMATCH'
+                });
+            }
+        }
+    }
+
     try {
         const nameFilter = typeof staff_name === 'string' && staff_name.trim().length > 0 ? staff_name.trim() : undefined;
 
@@ -1727,6 +2022,92 @@ app.post('/api/auth/verify-pin', verifyPinLimiter, authMiddleware, tenantAccessM
         });
     } catch (e: any) {
         res.status(500).json({ error: 'Verification failed' });
+    }
+});
+
+/**
+ * POST /api/auth/setup-pin
+ * Authenticated user sets a Fast PIN on their ACTIVE device.
+ * Body: { pin, deviceFingerprint? }
+ */
+app.post('/api/auth/setup-pin', authMiddleware, tenantAccessMiddleware, async (req, res) => {
+    const { pin, deviceFingerprint } = req.body || {};
+    const staffId = req.staffId;
+    const restaurantId = req.restaurantId;
+
+    if (!pin || typeof pin !== 'string' || !/^\d{4,6}$/.test(pin)) {
+        return res.status(400).json({ error: 'PIN must be 4-6 digits' });
+    }
+    if (!staffId || !restaurantId) {
+        return res.status(401).json({ error: 'Authentication required' });
+    }
+
+    // Resolve device fingerprint from body or ff_device cookie
+    const fp = deviceFingerprint || req.cookies?.ff_device;
+
+    try {
+        // Verify the caller's device is ACTIVE for this restaurant
+        const deviceRecord = fp
+            ? await prisma.registered_devices.findFirst({
+                where: {
+                    restaurant_id: restaurantId,
+                    device_fingerprint: fp
+                }
+            })
+            : null;
+
+        if (!deviceRecord) {
+            return res.status(403).json({
+                error: 'No active device found for this restaurant.',
+                code: 'DEVICE_NOT_ACTIVE'
+            });
+        }
+
+        if (deviceRecord.device_status !== 'ACTIVE') {
+            return res.status(403).json({
+                error: 'Device is not active.',
+                code: 'DEVICE_NOT_ACTIVE'
+            });
+        }
+
+        if (deviceRecord.device_mode === 'PERSONAL_DEVICE' && deviceRecord.user_id && deviceRecord.user_id !== staffId) {
+            return res.status(403).json({
+                error: 'This device is assigned to another user.',
+                code: 'DEVICE_ASSIGNED_TO_OTHER_USER'
+            });
+        }
+
+        // Hash the PIN using bcrypt (same cost as staff PIN)
+        const pinHash = await bcrypt.hash(pin, 12);
+
+        await prisma.staff.update({
+            where: { id: staffId },
+            data: {
+                hashed_pin: pinHash,
+                pin: '',
+                must_change_pin: false
+            }
+        });
+
+        await prisma.audit_logs.create({
+            data: {
+                restaurant_id: restaurantId,
+                staff_id: staffId,
+                action_type: 'STAFF_PIN_SETUP',
+                entity_type: 'STAFF',
+                entity_id: staffId,
+                details: {
+                    device_id: deviceRecord.id,
+                    device_fingerprint_prefix: fp.slice(0, 12)
+                },
+                ip_address: req.ip || 'unknown'
+            }
+        });
+
+        res.json({ ok: true });
+    } catch (e: any) {
+        console.error('[AUTH] POST /setup-pin error:', e.message);
+        res.status(500).json({ error: 'PIN setup failed' });
     }
 });
 

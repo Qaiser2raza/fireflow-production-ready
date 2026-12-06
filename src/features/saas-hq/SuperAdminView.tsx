@@ -9,6 +9,8 @@ import { fetchWithAuth } from '../../shared/lib/authInterceptor';
 import { LicenseKey } from '../../shared/lib/cloudClient';
 import { ProvisionRestaurantModal } from './ProvisionRestaurantModal';
 import { inviteStateMeta } from './provisionHelpers';
+import { InviteManagement } from './InviteManagement';
+import { DeviceGovernance } from './DeviceGovernance';
 
 // ==========================================
 // TYPES
@@ -79,7 +81,7 @@ interface SuperAdminViewProps {
 }
 
 export const SuperAdminView: React.FC<SuperAdminViewProps> = ({ onEnterRestaurant }) => {
-  const [activeTab, setActiveTab] = useState<'overview' | 'restaurants' | 'payments' | 'licenses'>('overview');
+  const [activeTab, setActiveTab] = useState<'overview' | 'restaurants' | 'payments' | 'licenses' | 'invites' | 'devices'>('overview');
   const [restaurants, setRestaurants] = useState<RestaurantWithOwner[]>([]);
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
@@ -388,7 +390,7 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({ onEnterRestauran
       {/* Navigation Tabs */}
       <div className="bg-slate-900/30 border-b border-slate-800 px-6">
         <div className="max-w-7xl mx-auto flex gap-8">
-          {['overview', 'restaurants', 'payments', 'licenses'].map(tab => (
+          {['overview', 'restaurants', 'payments', 'licenses', 'invites', 'devices'].map(tab => (
             <button
               key={tab}
               onClick={() => setActiveTab(tab as any)}
@@ -874,6 +876,12 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({ onEnterRestauran
               </div>
             </div>
           </div>
+        )}
+        {activeTab === 'invites' && (
+          <InviteManagement onRefresh={() => void fetchData()} />
+        )}
+        {activeTab === 'devices' && (
+          <DeviceGovernance onRefresh={() => void fetchData()} />
         )}
       </main>
 

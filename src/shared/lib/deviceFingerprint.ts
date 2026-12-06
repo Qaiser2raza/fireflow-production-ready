@@ -18,6 +18,74 @@ interface StoredTerminalTrust {
   staffRoster: TrustedStaffMember[];
 }
 
+export interface DeviceMetadata {
+  deviceFingerprint: string;
+  deviceName: string;
+  deviceType: 'DESKTOP' | 'TABLET' | 'MOBILE';
+}
+
+const DEVICE_META_KEY = 'fireflow-device-meta';
+
+/** Detect device type from user agent. */
+function detectDeviceType(): 'DESKTOP' | 'TABLET' | 'MOBILE' {
+  if (typeof navigator === 'undefined') return 'DESKTOP';
+  const ua = navigator.userAgent.toLowerCase();
+  const isTablet = /ipad|tablet|(android(?!.*mobile))/i.test(ua);
+  const isMobile = /mobile|android|iphone|ipod|blackberry|iemobile|opera mini/i.test(ua);
+  if (isTablet) return 'TABLET';
+  if (isMobile) return 'MOBILE';
+  return 'DESKTOP';
+}
+
+/** Persist device metadata to IndexedDB (idb) so iOS/mobile keep stable identity across sessions. */
+async function persistDeviceMetaToIndexedDB(meta: DeviceMetadata): Promise<void> {
+  if (typeof window === 'undefined' || !window.indexedDB) return;
+  try {
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const req = window.indexedDB.open('FireflowDeviceMeta', 1);
+      req.onupgradeneeded = () => {
+        req.result.createObjectStore('meta', { keyPath: 'key' });
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    const tx = db.transaction('meta', 'readwrite');
+    tx.objectStore('meta').put({ key: DEVICE_META_KEY, ...meta });
+    await new Promise<void>((resolve, reject) => {
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  } catch {
+    // IndexedDB may be blocked/quota-exceeded; localStorage is the fallback.
+  }
+}
+
+/** Read device metadata from IndexedDB. */
+async function readDeviceMetaFromIndexedDB(): Promise<DeviceMetadata | null> {
+  if (typeof window === 'undefined' || !window.indexedDB) return null;
+  try {
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const req = window.indexedDB.open('FireflowDeviceMeta', 1);
+      req.onupgradeneeded = () => {
+        req.result.createObjectStore('meta', { keyPath: 'key' });
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    const tx = db.transaction('meta', 'readonly');
+    const record = await new Promise<any>((resolve, reject) => {
+      const r = tx.objectStore('meta').get(DEVICE_META_KEY);
+      r.onsuccess = () => resolve(r.result);
+      r.onerror = () => reject(r.error);
+    });
+    db.close();
+    return record || null;
+  } catch {
+    return null;
+  }
+}
+
 /** Single SHA-256 browser-local pseudonymous terminal identifier used everywhere. */
 export async function getTrustedDeviceFingerprint(): Promise<string | null> {
   if (typeof window === 'undefined' || !window.crypto?.subtle) return null;
@@ -35,6 +103,44 @@ export async function getTrustedDeviceFingerprint(): Promise<string | null> {
   ].join('|');
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(source));
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+/**
+ * Returns stable device metadata (fingerprint + name + type) for all browsers/devices.
+ * Persists device identifier in both localStorage and IndexedDB so iOS/mobile
+ * browsers keep stable device identity across sessions.
+ */
+export async function getDeviceMetadata(): Promise<DeviceMetadata> {
+  // Try IndexedDB first (iOS/mobile stability)
+  const indexedMeta = await readDeviceMetaFromIndexedDB();
+  if (indexedMeta) {
+    // Ensure localStorage has the same fingerprint
+    if (!localStorage.getItem(DEVICE_ID_KEY)) {
+      localStorage.setItem(DEVICE_ID_KEY, indexedMeta.deviceFingerprint);
+    }
+    return indexedMeta;
+  }
+
+  const fingerprint = await getTrustedDeviceFingerprint();
+  if (!fingerprint) {
+    // Fallback: generate a random fingerprint
+    const fallback = crypto.randomUUID().replace(/-/g, '').slice(0, 64);
+    const meta: DeviceMetadata = {
+      deviceFingerprint: fallback,
+      deviceName: getDeviceName(),
+      deviceType: detectDeviceType(),
+    };
+    await persistDeviceMetaToIndexedDB(meta);
+    return meta;
+  }
+
+  const meta: DeviceMetadata = {
+    deviceFingerprint: fingerprint,
+    deviceName: getDeviceName(),
+    deviceType: detectDeviceType(),
+  };
+  await persistDeviceMetaToIndexedDB(meta);
+  return meta;
 }
 
 export function getDeviceName(): string {

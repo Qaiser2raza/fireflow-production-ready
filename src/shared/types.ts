@@ -15,6 +15,16 @@ export type LoginResult =
         requiresRestaurantSelection: true;
         restaurants: Array<{ restaurant_id: string; name: string; slug: string; role: string }>;
         selectionToken: string;
+    }
+    | {
+        otpRequired: true;
+        email: string;
+    }
+    | {
+        devicePending: true;
+        deviceId: string;
+        pairingCode: string;
+        message: string;
     };
 
 export type SectionType = 'DINING' | 'DELIVERY' | 'TAKEAWAY' | 'HIDDEN';
