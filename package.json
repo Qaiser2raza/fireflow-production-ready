@@ -23,6 +23,7 @@
     "electron": "cross-env NODE_ENV=production node scripts/launch-electron.js",
     "test:integration": "node ./scripts/integration/delivery-test.js",
     "seed:coa": "tsx scripts/seed-coa.ts",
+    "seed:super-admin": "npx tsx scripts/ensure-super-admin.ts",
     "electron:dev": "concurrently \"npm run dev\" \"cross-env NODE_ENV=development node scripts/launch-electron.js\"",
     "electron:build": "npm run build:backend && npm run build && electron-builder",
     "migrate:pins": "tsx scripts/migrate-pins-to-bcrypt.ts",

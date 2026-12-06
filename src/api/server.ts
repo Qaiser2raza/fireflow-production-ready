@@ -2213,7 +2213,7 @@ async function handleUserSessionRefresh(req: any, res: any, cookieToken: string)
         res.json({ ...payload, access_token: accessToken, expires_in: 15 * 60 });
     } catch (error: any) {
         console.error('[ERROR] /api/auth/refresh (user session):', error.message);
-        res.status(500).json({ error: 'Token refresh failed' });
+        res.status(401).json({ error: 'Token refresh failed' });
     }
 }
 
@@ -2344,7 +2344,7 @@ app.post('/api/auth/refresh', async (req, res) => {
 
     } catch (error: any) {
         console.error('[ERROR] /api/auth/refresh:', error.message);
-        res.status(500).json({ error: 'Token refresh failed' });
+        res.status(401).json({ error: 'Token refresh failed' });
     }
 });
 

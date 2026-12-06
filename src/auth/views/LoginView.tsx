@@ -185,8 +185,10 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLogin, restaurantName, o
         return;
       }
 
-      if (result === false) {
-        // App.tsx already showed a notification. Just reset processing state.
+      if (result === false || (result && typeof result === 'object' && 'error' in (result as any))) {
+        // App.tsx already showed a notification. Surface error on screen too.
+        const errorMsg = (result as any).error || 'Login failed';
+        setError(errorMsg);
         setIsProcessing(false);
         return;
       }

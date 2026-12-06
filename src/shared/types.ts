@@ -11,6 +11,7 @@ export type UserRole = 'ADMIN' | 'SUPER_ADMIN' | 'MANAGER' | 'CASHIER' | 'SERVER
  */
 export type LoginResult =
     | boolean
+    | { error: string }
     | {
         requiresRestaurantSelection: true;
         restaurants: Array<{ restaurant_id: string; name: string; slug: string; role: string }>;

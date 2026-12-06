@@ -393,29 +393,32 @@ export class AuthController {
       // Task 04: same tenant status / trial check as the owner paths. A suspended
       // (READ_ONLY) tenant still signs in and sees the warning; only BLOCKED is
       // rejected, and reads are never blocked here.
+      // Super Admin is never blocked by tenant status — manages all tenants.
       let tenantAccess = null;
-      try {
-        tenantAccess = await getTenantAccess(this.prisma, staff.restaurant_id);
-      } catch {
-        tenantAccess = null;
-      }
+      if (staff.role !== 'SUPER_ADMIN') {
+        try {
+          tenantAccess = await getTenantAccess(this.prisma, staff.restaurant_id);
+        } catch {
+          tenantAccess = null;
+        }
 
-      if (tenantAccess && tenantAccess.mode === 'BLOCKED') {
-        res.status(403).json({
-          error: 'This restaurant account is blocked. Please contact support.',
-          code: TENANT_ACCESS_BLOCKED_CODE,
-        });
-        return;
-      }
+        if (tenantAccess && tenantAccess.mode === 'BLOCKED') {
+          res.status(403).json({
+            error: 'This restaurant account is blocked. Please contact support.',
+            code: TENANT_ACCESS_BLOCKED_CODE,
+          });
+          return;
+        }
 
-      // Task 07b: Invite-created restaurants start PENDING_APPROVAL; block login
-      // until a SaaS admin approves the onboarding request.
-      if (staff.restaurants.approval_status === 'PENDING_APPROVAL') {
-        res.status(403).json({
-          error: 'This restaurant is pending approval. Please contact support.',
-          code: 'TENANT_PENDING_APPROVAL'
-        });
-        return;
+        // Task 07b: Invite-created restaurants start PENDING_APPROVAL; block login
+        // until a SaaS admin approves the onboarding request.
+        if (staff.restaurants.approval_status === 'PENDING_APPROVAL') {
+          res.status(403).json({
+            error: 'This restaurant is pending approval. Please contact support.',
+            code: 'TENANT_PENDING_APPROVAL'
+          });
+          return;
+        }
       }
 
       // Check email verification status
@@ -583,7 +586,7 @@ export class AuthController {
         }
       }
 
-      const deviceTrusted = device
+      let deviceTrusted = device
         ? await this.staffDeviceService.isTrusted(staff.id, staff.restaurant_id, device.fingerprint)
         : false;
 
@@ -608,95 +611,124 @@ export class AuthController {
         : null;
 
       if (device) {
-        if (!deviceRecord) {
-          // No registered device for this fingerprint — check quota and create PENDING.
-          const restaurant = await this.prisma.restaurants.findUnique({
-            where: { id: staff.restaurant_id },
-            select: { max_devices: true }
-          });
-          const activeCount = await this.prisma.registered_devices.count({
-            where: { restaurant_id: staff.restaurant_id, device_status: 'ACTIVE' }
-          });
-          const maxDevices = restaurant?.max_devices ?? 5;
-          if (activeCount >= maxDevices) {
-            res.status(403).json({
-              error: 'Device limit reached for this restaurant.',
-              code: 'DEVICE_LIMIT_REACHED'
+        // Super Admin bypasses device governance — always auto-activated and trusted.
+        // Do NOT touch registered_devices when restaurant_id is null/empty (non-null FK).
+        if (staff.role === 'SUPER_ADMIN') {
+          if (staff.restaurant_id) {
+            if (!deviceRecord) {
+              await this.prisma.registered_devices.create({
+                data: {
+                  restaurant_id: staff.restaurant_id,
+                  staff_id: staff.id,
+                  device_name: device?.name || 'HQ Super Admin Device',
+                  device_fingerprint: device.fingerprint,
+                  device_type: undefined,
+                  device_mode: 'PERSONAL_DEVICE',
+                  user_id: staff.id,
+                  device_status: 'ACTIVE',
+                  device_external_id: crypto.randomBytes(16).toString('hex'),
+                  last_ip: ipAddress,
+                  last_seen_at: new Date()
+                },
+              });
+            } else if (deviceRecord.device_status !== 'ACTIVE') {
+              await this.prisma.registered_devices.update({
+                where: { id: deviceRecord.id },
+                data: { device_status: 'ACTIVE', last_seen_at: new Date(), last_ip: ipAddress }
+              });
+            }
+          }
+          deviceTrusted = true;
+        } else {
+          if (!deviceRecord) {
+            // No registered device for this fingerprint — check quota and create PENDING.
+            const restaurant = await this.prisma.restaurants.findUnique({
+              where: { id: staff.restaurant_id },
+              select: { max_devices: true }
+            });
+            const activeCount = await this.prisma.registered_devices.count({
+              where: { restaurant_id: staff.restaurant_id, device_status: 'ACTIVE' }
+            });
+            const maxDevices = restaurant?.max_devices ?? 5;
+            if (activeCount >= maxDevices) {
+              res.status(403).json({
+                error: 'Device limit reached for this restaurant.',
+                code: 'DEVICE_LIMIT_REACHED'
+              });
+              return;
+            }
+            const pairingCode = 'FF-' + crypto.randomBytes(3).toString('hex').toUpperCase();
+            const newDevice = await this.prisma.registered_devices.create({
+              data: {
+                restaurant_id: staff.restaurant_id,
+                staff_id: staff.id,
+                device_name: device?.name || 'Unknown Device',
+                device_fingerprint: device.fingerprint,
+                device_type: undefined,
+                device_mode: 'PERSONAL_DEVICE',
+                user_id: staff.id,
+                device_status: 'PENDING',
+                device_external_id: crypto.randomBytes(16).toString('hex'),
+                pairing_code: pairingCode,
+                last_ip: ipAddress,
+                last_seen_at: new Date()
+              },
+            });
+            await this.prisma.audit_logs.create({
+              data: {
+                restaurant_id: staff.restaurant_id,
+                staff_id: staff.id,
+                action_type: 'DEVICE_PENDING_APPROVAL',
+                entity_type: 'REGISTERED_DEVICE',
+                details: { pairing_code: pairingCode, device_name: device?.name },
+                ip_address: ipAddress
+              }
+            });
+            res.status(202).json({
+              status: 'DEVICE_PENDING_APPROVAL',
+              deviceId: newDevice.id,
+              pairingCode,
+              message: 'Device created pending approval. Please contact your restaurant admin.'
             });
             return;
           }
-          const pairingCode = 'FF-' + crypto.randomBytes(3).toString('hex').toUpperCase();
-          const newDevice = await this.prisma.registered_devices.create({
-            data: {
-              restaurant_id: staff.restaurant_id,
-              staff_id: staff.id,
-              device_name: device?.name || 'Unknown Device',
-              device_fingerprint: device.fingerprint,
-              device_type: undefined,
-              device_mode: 'PERSONAL_DEVICE',
-              user_id: staff.id,
-              device_status: 'PENDING',
-              device_external_id: crypto.randomBytes(16).toString('hex'),
-              pairing_code: pairingCode,
-              last_ip: ipAddress,
-              last_seen_at: new Date()
-            }
-          });
-          await this.prisma.audit_logs.create({
-            data: {
-              restaurant_id: staff.restaurant_id,
-              staff_id: staff.id,
-              action_type: 'DEVICE_PENDING_APPROVAL',
-              entity_type: 'REGISTERED_DEVICE',
-              details: { pairing_code: pairingCode, device_name: device?.name },
-              ip_address: ipAddress
-            }
-          });
-          res.status(202).json({
-            status: 'DEVICE_PENDING_APPROVAL',
-            deviceId: newDevice.id,
-            pairingCode,
-            message: 'Device created pending approval. Please contact your restaurant admin.'
-          });
-          return;
-        }
 
-        if (deviceRecord.device_status === 'REVOKED') {
-          await this.prisma.audit_logs.create({
-            data: {
-              restaurant_id: staff.restaurant_id,
-              staff_id: staff.id,
-              action_type: 'STAFF_LOGIN_FAILED',
-              entity_type: 'STAFF',
-              entity_id: staff.id,
-              details: { reason: 'device_revoked', device_id: deviceRecord.id },
-              ip_address: ipAddress
-            }
-          });
-          res.status(403).json({
-            error: 'This device has been revoked. Please contact support.',
-            code: 'DEVICE_REVOKED'
-          });
-          return;
-        }
-        if (deviceRecord.device_status === 'ACTIVE') {
-          if (deviceRecord.device_mode === 'PERSONAL_DEVICE' && deviceRecord.user_id && deviceRecord.user_id !== staff.id) {
+          if (deviceRecord.device_status === 'REVOKED') {
+            await this.prisma.audit_logs.create({
+              data: {
+                restaurant_id: staff.restaurant_id,
+                staff_id: staff.id,
+                action_type: 'STAFF_LOGIN_FAILED',
+                entity_type: 'STAFF',
+                entity_id: staff.id,
+                details: { reason: 'device_revoked', device_id: deviceRecord.id },
+                ip_address: ipAddress
+              }
+            });
             res.status(403).json({
-              error: 'This device is assigned to another user.',
-              code: 'DEVICE_ASSIGNED_TO_OTHER_USER'
+              error: 'This device has been revoked. Please contact support.',
+              code: 'DEVICE_REVOKED'
             });
             return;
           }
-          // Update last_seen_at and last_ip
-          await this.prisma.registered_devices.update({
-            where: { id: deviceRecord.id },
-            data: { last_seen_at: new Date(), last_ip: ipAddress }
-          });
+          if (deviceRecord.device_status === 'ACTIVE') {
+            if (deviceRecord.device_mode === 'PERSONAL_DEVICE' && deviceRecord.user_id && deviceRecord.user_id !== staff.id) {
+              res.status(403).json({
+                error: 'This device is assigned to another user.',
+                code: 'DEVICE_ASSIGNED_TO_OTHER_USER'
+              });
+              return;
+            }
+            // Update last_seen_at and last_ip
+            await this.prisma.registered_devices.update({
+              where: { id: deviceRecord.id },
+              data: { last_seen_at: new Date(), last_ip: ipAddress }
+            });
+          }
+          // PENDING devices fall through — token generation will be skipped below
         }
-        // PENDING devices fall through — token generation will be skipped below
       }
 
-      // Successful Authentication -> reset failure count and update last_login
       const lastLoginAt = new Date();
       await this.prisma.staff.update({
         where: { id: staff.id },

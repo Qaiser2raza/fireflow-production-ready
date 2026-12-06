@@ -15,6 +15,7 @@ declare global {
 // --- COMPONENT IMPORTS ---
 import { useLocation, useNavigate } from 'react-router-dom';
 import { LoginView } from '../auth/views/LoginView';
+import { HqLoginView } from '../auth/views/HqLoginView';
 import { InviteSetupView } from '../auth/views/InviteSetupView';
 import { FastPinSetupModal } from '../auth/components/FastPinSetupModal';
 import { StaffPinSwitcherModal } from '../auth/components/StaffPinSwitcherModal';
@@ -498,8 +499,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       return completeLogin(data);
     } catch (err) {
-      addNotification('error', err instanceof Error ? `Authentication Failed: ${err.message}` : 'Authentication failed');
-      return false;
+      const errorMsg = err instanceof Error ? err.message : 'Authentication failed';
+      addNotification('error', `Authentication Failed: ${errorMsg}`);
+      return { error: errorMsg };
     }
   };
 
@@ -1300,6 +1302,8 @@ const AppContent = () => {
   const { pathname } = useLocation();
   // Public pre-auth routes. '/' is onboarding when enabled, '/login' is owner sign-in.
   const publicRoute = (pathname || '/').replace(/\/+$/, '') || '/';
+  // With HashRouter, the route lives in window.location.hash (e.g. #/hq, #/super-admin)
+  const hashRoute = (window.location.hash || '').replace(/^#\/?/, '').replace(/\/+$/, '').toLowerCase();
   const isMobile = useIsMobile();
   const [sidebarExpanded, setSidebarExpanded] = useState(true);
   const [showSessionModal, setShowSessionModal] = useState(false);
@@ -1425,6 +1429,15 @@ const AppContent = () => {
       );
     }
 
+    // SaaS HQ Control Plane — dedicated login at /hq and /super-admin,
+    // isolated from the standard restaurant POS login. Never redirects to
+    // the restaurant login flow; shows a dedicated HQ login screen instead.
+    if (hashRoute === 'hq' || hashRoute === 'super-admin') {
+      return (
+        <HqLoginView onLogin={login} />
+      );
+    }
+
     // Task 03f: while the silent session bootstrap runs, show a neutral loading
     // screen — never the login form, which would flash on every reload.
     if (sessionBootstrapping) {
@@ -1486,6 +1499,28 @@ const AppContent = () => {
         }}
         onLogout={logout}
       />
+    );
+  }
+
+  // HQ routes restricted to SUPER_ADMIN — normal restaurant owners/staff
+  // must never reach /hq or /super-admin from the restaurant app.
+  if ((hashRoute === 'hq' || hashRoute === 'super-admin') && currentUser.role !== 'SUPER_ADMIN') {
+    return (
+      <div className="min-h-screen bg-[#020617] flex items-center justify-center p-4">
+        <div className="bg-slate-900/80 backdrop-blur-xl border border-slate-800 p-8 rounded-3xl shadow-2xl text-center max-w-md w-full">
+          <Shield size={48} className="text-red-500 mb-4" />
+          <h2 className="text-white font-bold text-xl mb-2">Access Restricted</h2>
+          <p className="text-slate-400 mb-6">
+            The SaaS HQ Control Plane is restricted to System Administrators.
+          </p>
+          <button
+            onClick={() => navigate('/login')}
+            className="px-6 py-3 rounded-xl bg-gold-500 hover:bg-gold-600 text-black font-bold"
+          >
+            Go to Restaurant Login
+          </button>
+        </div>
+      </div>
     );
   }
 
