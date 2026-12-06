@@ -113,12 +113,17 @@ async function main() {
     },
   });
   const saAuth = await prepareStaffAuthFixture(prisma, saStaff.id);
-  await prisma.registered_devices.create({
-    data: {
+  const existingDevice = await prisma.registered_devices.findFirst({
+    where: {
       restaurant_id: saRestaurant.id,
       staff_id: saStaff.id,
-      device_name: 'M011 SA Terminal',
       device_fingerprint: saAuth.deviceFingerprint,
+    },
+  });
+  await prisma.registered_devices.update({
+    where: { id: existingDevice.id },
+    data: {
+      device_name: 'M011 SA Terminal',
       device_external_id: `sa-${ts}-${saAuth.deviceFingerprint}`,
       is_active: false,
       device_status: 'PENDING',

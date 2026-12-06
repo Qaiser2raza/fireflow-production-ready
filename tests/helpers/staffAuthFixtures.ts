@@ -41,6 +41,33 @@ export async function prepareStaffAuthFixture(
         },
     });
 
+    const restaurantId = (await prisma.staff.findUnique({ where: { id: staffId }, select: { restaurant_id: true } }))?.restaurant_id;
+
+    const existing = await prisma.registered_devices.findFirst({
+        where: { restaurant_id: restaurantId, staff_id: staffId, device_fingerprint: deviceFingerprint },
+    });
+    if (existing) {
+        await prisma.registered_devices.update({
+            where: { id: existing.id },
+            data: { device_status: 'ACTIVE' },
+        });
+    } else {
+        await prisma.registered_devices.create({
+            data: {
+                restaurant_id: restaurantId,
+                staff_id: staffId,
+                device_name: 'Fixture Device',
+                device_fingerprint: deviceFingerprint,
+                device_type: 'DESKTOP',
+                device_mode: 'PERSONAL_DEVICE',
+                user_id: staffId,
+                device_status: 'ACTIVE',
+                device_external_id: `fixture-${staffId}-${deviceFingerprint}`,
+            },
+        });
+    }
+
+    return { email, password, deviceFingerprint };
     return { email, password, deviceFingerprint };
 }
 
