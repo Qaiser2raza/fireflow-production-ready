@@ -275,7 +275,7 @@ export class AuthController {
     const ipAddress = req.ip || (req.headers['x-forwarded-for'] as string) || 'unknown';
 
     try {
-      const { email, password, pin, device_fingerprint, device_name } = req.body;
+      const { email, password, pin, otp, device_fingerprint, device_name } = req.body;
 
       if (!email || typeof email !== 'string') {
         res.status(400).json({ error: 'Email is required' });
@@ -340,7 +340,7 @@ export class AuthController {
         where: { email: normalizedEmail },
         include: {
           restaurants: {
-            select: { id: true, name: true, slug: true, is_active: true, onboarding_status: true }
+            select: { id: true, name: true, slug: true, is_active: true, onboarding_status: true, approval_status: true }
           }
         }
       });
@@ -408,13 +408,88 @@ export class AuthController {
         return;
       }
 
-      // Check email verification status
-      if (!staff.is_email_verified) {
+      // Task 07b: Invite-created restaurants start PENDING_APPROVAL; block login
+      // until a SaaS admin approves the onboarding request.
+      if (staff.restaurants.approval_status === 'PENDING_APPROVAL') {
         res.status(403).json({
-          error: 'Please verify your email address before logging in.',
-          code: 'EMAIL_NOT_VERIFIED'
+          error: 'This restaurant is pending approval. Please contact support.',
+          code: 'TENANT_PENDING_APPROVAL'
         });
         return;
+      }
+
+      // Check email verification status
+      if (!staff.is_email_verified) {
+        // Only invite-submitted owners with a pending OTP go through the OTP flow.
+        // Existing users with email_verified=false but no OTP hash get the legacy error.
+        if (!staff.otp_hash) {
+          res.status(403).json({
+            error: 'Please verify your email address before logging in.',
+            code: 'EMAIL_NOT_VERIFIED'
+          });
+          return;
+        }
+
+        // OTP not yet provided → ask the frontend to prompt for it
+        if (!otp) {
+          res.status(202).json({
+            error: 'Email verification required',
+            code: 'OTP_REQUIRED',
+            email: staff.email
+          });
+          return;
+        }
+
+        // OTP provided: verify sha256(otp) against stored hash
+        if (!staff.otp_expires_at || staff.otp_expires_at < new Date()) {
+          res.status(403).json({
+            error: 'No valid OTP on file. Request a new one.',
+            code: 'OTP_NOT_FOUND'
+          });
+          return;
+        }
+        if (staff.otp_attempts >= 5) {
+          res.status(403).json({
+            error: 'Too many OTP attempts. Request a new one.',
+            code: 'OTP_ATTEMPTS_EXCEEDED'
+          });
+          return;
+        }
+
+        const otpMatch = crypto.createHash('sha256').update(otp).digest('hex') === staff.otp_hash;
+        if (!otpMatch) {
+          await this.prisma.staff.update({
+            where: { id: staff.id },
+            data: { otp_attempts: (staff.otp_attempts || 0) + 1 }
+          });
+          await this.prisma.audit_logs.create({
+            data: {
+              restaurant_id: staff.restaurant_id,
+              staff_id: staff.id,
+              action_type: 'STAFF_LOGIN_FAILED',
+              entity_type: 'STAFF',
+              entity_id: staff.id,
+              details: { reason: 'otp_mismatch', attempts: (staff.otp_attempts || 0) + 1 },
+              ip_address: ipAddress
+            }
+          });
+          res.status(403).json({
+            error: 'Invalid verification code',
+            code: 'OTP_INVALID'
+          });
+          return;
+        }
+
+        // OTP matched: mark email verified, clear OTP fields
+        await this.prisma.staff.update({
+          where: { id: staff.id },
+          data: {
+            is_email_verified: true,
+            otp_hash: null,
+            otp_expires_at: null,
+            otp_attempts: 0
+          }
+        });
       }
 
       // Handle PRIMARY MODE (Email + Password)
@@ -516,6 +591,109 @@ export class AuthController {
       // owner/manager trust action (`POST /api/terminals/trust`) grants PIN trust.
       if (isPinMode && device) {
         await this.staffDeviceService.touch(staff.id, staff.restaurant_id, device.fingerprint);
+      }
+
+      // Task 07b: Device governance on login.
+      // When device_fingerprint is supplied and no registered device exists,
+      // create a PENDING device (subject to max_devices quota). Backward
+      // compatible: logins without device_fingerprint outside cloud mode
+      // skip device checks entirely.
+      const deviceRecord = device
+        ? await this.prisma.registered_devices.findFirst({
+            where: {
+              restaurant_id: staff.restaurant_id,
+              device_fingerprint: device.fingerprint
+            }
+          })
+        : null;
+
+      if (device) {
+        if (!deviceRecord) {
+          // No registered device for this fingerprint — check quota and create PENDING.
+          const restaurant = await this.prisma.restaurants.findUnique({
+            where: { id: staff.restaurant_id },
+            select: { max_devices: true }
+          });
+          const activeCount = await this.prisma.registered_devices.count({
+            where: { restaurant_id: staff.restaurant_id, device_status: 'ACTIVE' }
+          });
+          const maxDevices = restaurant?.max_devices ?? 5;
+          if (activeCount >= maxDevices) {
+            res.status(403).json({
+              error: 'Device limit reached for this restaurant.',
+              code: 'DEVICE_LIMIT_REACHED'
+            });
+            return;
+          }
+          const pairingCode = 'FF-' + crypto.randomBytes(3).toString('hex').toUpperCase();
+          const newDevice = await this.prisma.registered_devices.create({
+            data: {
+              restaurant_id: staff.restaurant_id,
+              staff_id: staff.id,
+              device_name: device?.name || 'Unknown Device',
+              device_fingerprint: device.fingerprint,
+              device_type: undefined,
+              device_mode: 'PERSONAL_DEVICE',
+              user_id: staff.id,
+              device_status: 'PENDING',
+              device_external_id: crypto.randomBytes(16).toString('hex'),
+              pairing_code: pairingCode,
+              last_ip: ipAddress,
+              last_seen_at: new Date()
+            }
+          });
+          await this.prisma.audit_logs.create({
+            data: {
+              restaurant_id: staff.restaurant_id,
+              staff_id: staff.id,
+              action_type: 'DEVICE_PENDING_APPROVAL',
+              entity_type: 'REGISTERED_DEVICE',
+              details: { pairing_code: pairingCode, device_name: device?.name },
+              ip_address: ipAddress
+            }
+          });
+          res.status(202).json({
+            status: 'DEVICE_PENDING_APPROVAL',
+            deviceId: newDevice.id,
+            pairingCode,
+            message: 'Device created pending approval. Please contact your restaurant admin.'
+          });
+          return;
+        }
+
+        if (deviceRecord.device_status === 'REVOKED') {
+          await this.prisma.audit_logs.create({
+            data: {
+              restaurant_id: staff.restaurant_id,
+              staff_id: staff.id,
+              action_type: 'STAFF_LOGIN_FAILED',
+              entity_type: 'STAFF',
+              entity_id: staff.id,
+              details: { reason: 'device_revoked', device_id: deviceRecord.id },
+              ip_address: ipAddress
+            }
+          });
+          res.status(403).json({
+            error: 'This device has been revoked. Please contact support.',
+            code: 'DEVICE_REVOKED'
+          });
+          return;
+        }
+        if (deviceRecord.device_status === 'ACTIVE') {
+          if (deviceRecord.device_mode === 'PERSONAL_DEVICE' && deviceRecord.user_id && deviceRecord.user_id !== staff.id) {
+            res.status(403).json({
+              error: 'This device is assigned to another user.',
+              code: 'DEVICE_ASSIGNED_TO_OTHER_USER'
+            });
+            return;
+          }
+          // Update last_seen_at and last_ip
+          await this.prisma.registered_devices.update({
+            where: { id: deviceRecord.id },
+            data: { last_seen_at: new Date(), last_ip: ipAddress }
+          });
+        }
+        // PENDING devices fall through — token generation will be skipped below
       }
 
       // Successful Authentication -> reset failure count and update last_login

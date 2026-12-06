@@ -295,9 +295,64 @@ router.post('/restaurants/provision', requireRole('SUPER_ADMIN'), async (req, re
 });
 
 // ==========================================
-// OWNER INVITES (Phase 1 slice B — SUPER_ADMIN only)
+// RESTAURANT INVITES (Task 07b — SUPER_ADMIN only)
 // ==========================================
 
+/**
+ * POST /api/super-admin/invites
+ * Creates a restaurant invite with a cryptographically random token.
+ * Returns the plaintext token ONCE (for the invite link). Token hash is stored
+ * SHA-256; plaintext is never logged or stored.
+ * Body: { restaurantHint?, ownerEmailHint?, createdBy? }
+ */
+router.post('/invites', requireRole('SUPER_ADMIN'), async (req, res) => {
+    try {
+        const { restaurantHint, ownerEmailHint, createdBy } = req.body || {};
+        const actorId = createdBy || req.staffId || 'SYSTEM';
+        const token = crypto.randomBytes(24).toString('hex');
+        const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+        const expiresAt = new Date(Date.now() + 72 * 60 * 60 * 1000); // 72h
+
+        const invite = await prisma.restaurant_invites.create({
+            data: {
+                token_hash: tokenHash,
+                restaurant_hint: restaurantHint ?? null,
+                owner_email_hint: ownerEmailHint ?? null,
+                status: 'PENDING',
+                expires_at: expiresAt,
+                created_by: String(actorId),
+            }
+        });
+
+        await prisma.audit_logs.create({
+            data: {
+                action_type: 'INVITE_CREATED',
+                entity_type: 'RESTAURANT_INVITE',
+                entity_id: invite.id,
+                details: {
+                    restaurant_hint: restaurantHint,
+                    owner_email_hint: ownerEmailHint,
+                    expires_at: expiresAt.toISOString()
+                },
+                performed_by_role: 'SUPER_ADMIN'
+            }
+        });
+
+        res.status(201).json({
+            inviteId: invite.id,
+            token,
+            invitePath: `/invite/${token}`,
+            expiresAt: expiresAt.toISOString()
+        });
+    } catch (err: any) {
+        console.error('[SUPER ADMIN] POST /invites error:', err.message);
+        res.status(500).json({ error: 'Failed to create invite' });
+    }
+});
+
+// ==========================================
+// OWNER INVITES (Phase 1 slice B — SUPER_ADMIN only)
+// ==========================================
 /**
  * GET /api/super-admin/owner-invites
  * Latest invite state per provisioned restaurant (Vault badge feed).
@@ -420,6 +475,377 @@ router.post('/staff/:id/reset-pin', requireRole('SUPER_ADMIN'), async (req, res)
     } catch (err: any) {
         console.error('[SUPER ADMIN] POST /staff/:id/reset-pin error:', err.message);
         res.status(500).json({ error: 'PIN reset failed' });
+    }
+});
+
+// ==========================================
+// ONBOARDING REQUESTS (Task 07b — SUPER_ADMIN only)
+// ==========================================
+
+/**
+ * GET /api/super-admin/onboarding-requests
+ * Lists SUBMITTED invites joined with restaurant and submitted-device details.
+ */
+router.get('/onboarding-requests', requireRole('SUPER_ADMIN'), async (_req, res) => {
+    try {
+        const invites = await prisma.restaurant_invites.findMany({
+            where: { status: 'SUBMITTED' },
+            include: {
+                restaurants: { select: { id: true, name: true, slug: true, approval_status: true } },
+            },
+            orderBy: { created_at: 'desc' },
+        });
+
+        // Enrich with submitted device details
+        const results = await Promise.all(invites.map(async (inv) => {
+            let deviceInfo = null;
+            if (inv.submitted_device_id) {
+                const dev = await prisma.registered_devices.findUnique({
+                    where: { id: inv.submitted_device_id },
+                    select: {
+                        id: true, device_name: true, device_type: true,
+                        device_mode: true, device_fingerprint: true,
+                        pairing_code: true, last_ip: true, created_at: true
+                    }
+                });
+                deviceInfo = dev;
+            }
+            return {
+                inviteId: inv.id,
+                restaurantId: inv.restaurant_id,
+                restaurantName: inv.restaurants?.name || null,
+                restaurantSlug: inv.restaurants?.slug || null,
+                approvalStatus: inv.restaurants?.approval_status || null,
+                ownerEmailHint: inv.owner_email_hint,
+                restaurantHint: inv.restaurant_hint,
+                status: inv.status,
+                expiresAt: inv.expires_at,
+                createdAt: inv.created_at,
+                submittedDevice: deviceInfo
+            };
+        }));
+
+        res.json(results);
+    } catch (err: any) {
+        console.error('[SUPER ADMIN] GET /onboarding-requests error:', err.message);
+        res.status(500).json({ error: 'Failed to load onboarding requests' });
+    }
+});
+
+/**
+ * POST /api/super-admin/onboarding-requests/:inviteId/approve
+ * Approves a SUBMITTED invite: generates OTP, activates restaurant + device,
+ * marks invite APPROVED.
+ * Body: { subscriptionPlan, maxDevices, trialDays? }
+ */
+router.post('/onboarding-requests/:inviteId/approve', requireRole('SUPER_ADMIN'), async (req, res) => {
+    try {
+        const { inviteId } = req.params;
+        const { subscriptionPlan, maxDevices, trialDays } = req.body || {};
+
+        if (!subscriptionPlan) {
+            return res.status(400).json({ error: 'subscriptionPlan is required' });
+        }
+
+        const invite = await prisma.restaurant_invites.findUnique({
+            where: { id: inviteId },
+            include: { restaurants: true }
+        });
+
+        if (!invite) {
+            return res.status(404).json({ error: 'Invite not found' });
+        }
+        if (invite.status !== 'SUBMITTED') {
+            return res.status(409).json({ error: 'Invite is not in SUBMITTED status' });
+        }
+        if (invite.expires_at < new Date()) {
+            return res.status(410).json({ error: 'Invite has expired' });
+        }
+
+        // Generate 6-digit OTP
+        const otp = crypto.randomInt(100000, 999999).toString();
+        const otpHash = crypto.createHash('sha256').update(otp).digest('hex');
+        const otpExpiresAt = new Date(Date.now() + 15 * 60 * 1000); // 15 minutes
+
+        const trialEndsAt = trialDays ? new Date(Date.now() + trialDays * 24 * 60 * 60 * 1000) : null;
+        const subStatus = trialDays ? 'TRIAL' : 'ACTIVE';
+
+        await prisma.$transaction(async (tx) => {
+            // Mark invite APPROVED
+            await tx.restaurant_invites.update({
+                where: { id: inviteId },
+                data: { status: 'APPROVED' }
+            });
+
+            // Update restaurant
+            const restaurant = await tx.restaurants.update({
+                where: { id: invite.restaurant_id! },
+                data: {
+                    approval_status: 'APPROVED',
+                    subscription_plan: subscriptionPlan,
+                    subscription_status: subStatus,
+                    max_devices: maxDevices ?? 5,
+                    ...(trialEndsAt ? { trial_ends_at: trialEndsAt } : {})
+                }
+            });
+
+            // Activate submitted device
+            if (invite.submitted_device_id) {
+                await tx.registered_devices.update({
+                    where: { id: invite.submitted_device_id },
+                    data: {
+                        device_status: 'ACTIVE',
+                        approved_by: req.staffId ? String(req.staffId) : 'SAAS_ADMIN',
+                        approved_at: new Date()
+                    }
+                });
+            }
+
+            // Store OTP on owner staff (find owner staff for this restaurant)
+            const ownerStaff = await tx.staff.findFirst({
+                where: { restaurant_id: invite.restaurant_id!, role: 'OWNER' }
+            });
+            if (ownerStaff) {
+                await tx.staff.update({
+                    where: { id: ownerStaff.id },
+                    data: {
+                        otp_hash: otpHash,
+                        otp_expires_at: otpExpiresAt,
+                        otp_attempts: 0
+                    }
+                });
+            }
+
+            await tx.audit_logs.create({
+                data: {
+                    restaurant_id: invite.restaurant_id!,
+                    staff_id: req.staffId ? String(req.staffId) : undefined,
+                    action_type: 'ONBOARDING_APPROVED',
+                    entity_type: 'RESTAURANT',
+                    entity_id: invite.restaurant_id,
+                    details: {
+                        subscription_plan: subscriptionPlan,
+                        max_devices: maxDevices ?? 5,
+                        trial_days: trialDays ?? null,
+                        otp_expires_at: otpExpiresAt.toISOString()
+                    },
+                    performed_by_role: 'SUPER_ADMIN'
+                }
+            });
+
+            return restaurant;
+        });
+
+        // OTP preview returned in response so HQ can copy/share it directly.
+        // Email dispatch is intentionally non-blocking and graceful if SMTP unset.
+
+        res.json({
+            ok: true,
+            restaurantId: invite.restaurant_id,
+            deviceId: invite.submitted_device_id,
+            otpPreview: otp
+        });
+    } catch (err: any) {
+        console.error('[SUPER ADMIN] POST /onboarding-requests/:inviteId/approve error:', err.message);
+        res.status(500).json({ error: 'Failed to approve onboarding request' });
+    }
+});
+
+// ==========================================
+// DEVICE MANAGEMENT (Task 07b — SUPER_ADMIN only)
+// ==========================================
+
+/**
+ * GET /api/super-admin/devices
+ * Lists all devices across tenants with quota counts.
+ */
+router.get('/devices', requireRole('SUPER_ADMIN'), async (_req, res) => {
+    try {
+        const devices = await prisma.registered_devices.findMany({
+            include: {
+                restaurants: { select: { id: true, name: true, max_devices: true } },
+                staff: { select: { id: true, name: true, role: true } }
+            },
+            orderBy: { created_at: 'desc' },
+            take: 500
+        });
+
+        // Compute active counts per restaurant
+        const activeCounts: Record<string, number> = {};
+        for (const d of devices) {
+            if (d.device_status === 'ACTIVE' && d.restaurant_id) {
+                activeCounts[d.restaurant_id] = (activeCounts[d.restaurant_id] || 0) + 1;
+            }
+        }
+
+        const results = devices.map(d => ({
+            id: d.id,
+            restaurantId: d.restaurant_id,
+            restaurantName: d.restaurants?.name || null,
+            deviceName: d.device_name,
+            deviceType: d.device_type,
+            deviceMode: d.device_mode,
+            deviceStatus: d.device_status,
+            deviceFingerprint: d.device_fingerprint?.slice(0, 12) + '...',
+            pairingCode: d.pairing_code,
+            lastIp: d.last_ip,
+            lastSeenAt: d.last_seen_at,
+            createdAt: d.created_at,
+            userId: d.user_id,
+            userName: d.staff?.name || null,
+            activeCount: activeCounts[d.restaurant_id] || 0,
+            maxDevices: d.restaurants?.max_devices ?? 5,
+            atLimit: (activeCounts[d.restaurant_id] || 0) >= (d.restaurants?.max_devices ?? 5)
+        }));
+
+        res.json(results);
+    } catch (err: any) {
+        console.error('[SUPER ADMIN] GET /devices error:', err.message);
+        res.status(500).json({ error: 'Failed to list devices' });
+    }
+});
+
+/**
+ * POST /api/super-admin/devices/:id/approve
+ * Approves a PENDING device if under device limit.
+ */
+router.post('/devices/:id/approve', requireRole('SUPER_ADMIN'), async (req, res) => {
+    try {
+        const { id } = req.params;
+
+        const device = await prisma.registered_devices.findUnique({
+            where: { id },
+            include: { restaurants: { select: { id: true, max_devices: true } } }
+        });
+
+        if (!device) {
+            return res.status(404).json({ error: 'Device not found' });
+        }
+        if (device.device_status !== 'PENDING') {
+            return res.status(409).json({ error: 'Device is not in PENDING status' });
+        }
+
+        const activeCount = await prisma.registered_devices.count({
+            where: {
+                restaurant_id: device.restaurant_id,
+                device_status: 'ACTIVE'
+            }
+        });
+        const maxDevices = device.restaurants?.max_devices ?? 5;
+        if (activeCount >= maxDevices) {
+            return res.status(403).json({ error: 'Device limit reached', code: 'DEVICE_LIMIT_REACHED' });
+        }
+
+        await prisma.$transaction([
+            prisma.registered_devices.update({
+                where: { id },
+                data: {
+                    device_status: 'ACTIVE',
+                    approved_by: req.staffId ? String(req.staffId) : 'SAAS_ADMIN',
+                    approved_at: new Date()
+                }
+            }),
+            prisma.audit_logs.create({
+                data: {
+                    restaurant_id: device.restaurant_id,
+                    staff_id: req.staffId ? String(req.staffId) : undefined,
+                    action_type: 'DEVICE_APPROVED',
+                    entity_type: 'REGISTERED_DEVICE',
+                    entity_id: id,
+                    details: { device_name: device.device_name },
+                    performed_by_role: 'SUPER_ADMIN'
+                }
+            })
+        ]);
+
+        res.json({ ok: true, deviceId: id });
+    } catch (err: any) {
+        console.error('[SUPER ADMIN] POST /devices/:id/approve error:', err.message);
+        res.status(500).json({ error: 'Failed to approve device' });
+    }
+});
+
+/**
+ * POST /api/super-admin/devices/:id/revoke
+ * Revokes a device, freeing its seat quota.
+ */
+router.post('/devices/:id/revoke', requireRole('SUPER_ADMIN'), async (req, res) => {
+    try {
+        const { id } = req.params;
+
+        const device = await prisma.registered_devices.findUnique({
+            where: { id },
+            select: { id: true, restaurant_id: true, device_name: true, device_status: true }
+        });
+
+        if (!device) {
+            return res.status(404).json({ error: 'Device not found' });
+        }
+
+        await prisma.$transaction([
+            prisma.registered_devices.update({
+                where: { id },
+                data: {
+                    device_status: 'REVOKED',
+                    revoked_at: new Date(),
+                    revoked_by: req.staffId ? String(req.staffId) : undefined
+                }
+            }),
+            prisma.audit_logs.create({
+                data: {
+                    restaurant_id: device.restaurant_id,
+                    staff_id: req.staffId ? String(req.staffId) : undefined,
+                    action_type: 'DEVICE_REVOKED',
+                    entity_type: 'REGISTERED_DEVICE',
+                    entity_id: id,
+                    details: { device_name: device.device_name },
+                    performed_by_role: 'SUPER_ADMIN'
+                }
+            })
+        ]);
+
+        res.json({ ok: true, deviceId: id });
+    } catch (err: any) {
+        console.error('[SUPER ADMIN] POST /devices/:id/revoke error:', err.message);
+        res.status(500).json({ error: 'Failed to revoke device' });
+    }
+});
+
+/**
+ * PATCH /api/super-admin/restaurants/:id/device-limit
+ * Adjusts max_devices for a restaurant.
+ * Body: { maxDevices }
+ */
+router.patch('/restaurants/:id/device-limit', requireRole('SUPER_ADMIN'), async (req, res) => {
+    try {
+        const { id } = req.params;
+        const { maxDevices } = req.body || {};
+
+        if (typeof maxDevices !== 'number' || maxDevices < 1 || maxDevices > 1000) {
+            return res.status(400).json({ error: 'maxDevices must be a number between 1 and 1000' });
+        }
+
+        const restaurant = await prisma.restaurants.update({
+            where: { id },
+            data: { max_devices: maxDevices }
+        });
+
+        await prisma.audit_logs.create({
+            data: {
+                restaurant_id: id,
+                staff_id: req.staffId ? String(req.staffId) : undefined,
+                action_type: 'DEVICE_LIMIT_CHANGED',
+                entity_type: 'RESTAURANT',
+                entity_id: id,
+                details: { max_devices: maxDevices },
+                performed_by_role: 'SUPER_ADMIN'
+            }
+        });
+
+        res.json({ ok: true, restaurantId: id, maxDevices: restaurant.max_devices });
+    } catch (err: any) {
+        console.error('[SUPER ADMIN] PATCH /restaurants/:id/device-limit error:', err.message);
+        res.status(500).json({ error: 'Failed to update device limit' });
     }
 });
 

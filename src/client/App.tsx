@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { Staff, Order, OrderStatus, Table, Section, MenuItem, MenuCategory, Notification, OrderItem, OrderType, TableStatus, PaymentBreakdown, Customer, Vendor, Station } from '../shared/types';
-import { Layout, Grid, LogOut, Settings, Users, Coffee, Bike, ShoppingBag, CreditCard, Utensils, Shield, RefreshCw, Clock, Bell, Moon, Sun, Boxes, UserCheck } from 'lucide-react';
+import { Layout, Grid, LogOut, Settings, Users, Coffee, Bike, ShoppingBag, CreditCard, Utensils, Shield, RefreshCw, Clock, Bell, Moon, Sun, Boxes, UserCheck, Lock } from 'lucide-react';
 import { useIsMobile } from './hooks/useIsMobile';
 
 declare global {
@@ -15,6 +15,8 @@ declare global {
 // --- COMPONENT IMPORTS ---
 import { useLocation, useNavigate } from 'react-router-dom';
 import { LoginView } from '../auth/views/LoginView';
+import { InviteSetupView } from '../auth/views/InviteSetupView';
+import { FastPinSetupModal } from '../auth/components/FastPinSetupModal';
 import { StaffPinSwitcherModal } from '../auth/components/StaffPinSwitcherModal';
 import { SessionExpiredView } from '../auth/views/SessionExpiredView';
 import { POSView } from '../operations/pos/POSView';
@@ -440,7 +442,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return true;
   };
 
-  const login = async (credentials: { email: string; password?: string; pin?: string; device_fingerprint?: string; device_name?: string; selection_token?: string; restaurant_id?: string }) => {
+  const login = async (credentials: { email: string; password?: string; pin?: string; device_fingerprint?: string; device_name?: string; selection_token?: string; restaurant_id?: string; otp?: string; deviceType?: string }) => {
     try {
       // Owner accounts with more than one restaurant finish in a second step:
       // the password check returns a short-lived selection token, not a session.
@@ -452,10 +454,35 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         body: JSON.stringify(credentials)
       });
 
+      // Mission 011 Step 3: handle OTP-required and device-pending responses
+      // before treating non-OK as a hard failure.
+      if (res.status === 202) {
+        const data = await res.json().catch(() => ({} as any));
+        if (data.code === 'OTP_REQUIRED') {
+          return { otpRequired: true as const, email: data.email || credentials.email };
+        }
+        if (data.status === 'DEVICE_PENDING_APPROVAL') {
+          return {
+            devicePending: true as const,
+            deviceId: data.deviceId,
+            pairingCode: data.pairingCode,
+            message: data.message,
+          };
+        }
+        // Other 202 → treat as unexpected
+        throw new Error(data.error || 'Authentication pending');
+      }
+
       if (!res.ok) {
         const errData = await res.json().catch(() => ({} as any));
         if (errData?.code === 'PIN_EXPIRED') {
           addNotification('error', 'This PIN has expired and can no longer be used. Request a new PIN from FireFlow support.');
+        }
+        if (errData?.code === 'DEVICE_REVOKED') {
+          throw new Error('DEVICE_REVOKED');
+        }
+        if (errData?.code === 'DEVICE_LIMIT_REACHED') {
+          throw new Error('DEVICE_LIMIT_REACHED');
         }
         throw new Error(errData?.error || 'Invalid credentials');
       }
@@ -1268,7 +1295,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
 // --- 3. THE UI CONTENT WRAPPER ---
 const AppContent = () => {
-  const { currentUser, activeView, setActiveView, login, logout, completeLogin, notifications, fetchInitialData, loading, orders, tables, activeSession, setupRequired, clearSetupRequired, onboardingState, setOnboardingState, sessionBootstrapping, offlineQueueStats, setOfflineQueueStats, retryAndFlush, isFlushActive, connectionStatus } = useAppContext();
+  const { currentUser, activeView, setActiveView, login, logout, completeLogin, notifications, addNotification, fetchInitialData, loading, orders, tables, activeSession, setupRequired, clearSetupRequired, onboardingState, setOnboardingState, sessionBootstrapping, offlineQueueStats, setOfflineQueueStats, retryAndFlush, isFlushActive, connectionStatus } = useAppContext();
   const navigate = useNavigate();
   const { pathname } = useLocation();
   // Public pre-auth routes. '/' is onboarding when enabled, '/login' is owner sign-in.
@@ -1277,6 +1304,7 @@ const AppContent = () => {
   const [sidebarExpanded, setSidebarExpanded] = useState(true);
   const [showSessionModal, setShowSessionModal] = useState(false);
   const [showPinSwitcher, setShowPinSwitcher] = useState(false);
+  const [showFastPinSetup, setShowFastPinSetup] = useState(false);
   const [terminalTrusted, setTerminalTrusted] = useState<boolean>(() => isTerminalTrusted());
   const [publicSignupEnabled, setPublicSignupEnabled] = useState(false);
   const [showNotifications, setShowNotifications] = useState(false);
@@ -1372,8 +1400,30 @@ const AppContent = () => {
     );
   }
 
-  if (!currentUser) {
+    if (!currentUser) {
     const existingRestaurantId = localStorage.getItem('restaurant_id');
+
+    // Mission 011 Step 3: Public invite setup route — /invite/:token
+    const inviteMatch = publicRoute.match(/^\/invite\/(.+)$/);
+    if (inviteMatch) {
+      return (
+        <InviteSetupView
+          onComplete={() => {
+            navigate('/login');
+          }}
+        />
+      );
+    }
+
+    // Mission 011 Step 3: Pairing redemption entry point — /pair
+    if (publicRoute === '/pair') {
+      return (
+        <LoginView
+          onLogin={login}
+          onCreateNew={publicSignupEnabled ? () => navigate('/') : undefined}
+        />
+      );
+    }
 
     // Task 03f: while the silent session bootstrap runs, show a neutral loading
     // screen — never the login form, which would flash on every reload.
@@ -1731,6 +1781,17 @@ let menuItems: any[] = [];
                 </button>
               )}
 
+              {currentUser?.role !== 'SUPER_ADMIN' && (
+                <button
+                  onClick={() => setShowFastPinSetup(true)}
+                  className="flex items-center gap-2 px-3 py-1.5 rounded-lg border border-slate-700 text-slate-400 hover:text-white hover:border-slate-600 transition-all"
+                  title="Set up Fast PIN for this device"
+                >
+                  <Lock size={14} />
+                  <span className="text-[10px] font-black uppercase tracking-widest hidden sm:block">Fast PIN</span>
+                </button>
+              )}
+
               <button
                 onClick={logout}
                 className="flex items-center gap-2 px-3 py-1.5 bg-red-500/10 hover:bg-red-500 text-red-500 hover:text-white rounded-lg transition-all border border-red-500/20 group"
@@ -1834,6 +1895,16 @@ activeView === 'STOCK_COUNT' ? (
           currentStaffEmail={currentUser.email || undefined}
           onClose={() => setShowPinSwitcher(false)}
           onSwitched={(data) => completeLogin?.(data)}
+        />
+      )}
+      {currentUser && (
+        <FastPinSetupModal
+          open={showFastPinSetup}
+          onClose={() => setShowFastPinSetup(false)}
+          onSuccess={() => {
+            setShowFastPinSetup(false);
+            addNotification('success', 'Fast PIN configured. You can now use PIN fast-switching.');
+          }}
         />
       )}
     </div>
