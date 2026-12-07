@@ -352,9 +352,11 @@ export const getQrTableSecret = (): string => {
 // In production, ALLOWED_ORIGINS must be set. In dev/test, localhost origins
 // are allowed so the Electron and local dev servers work without explicit config.
 const DEFAULT_DEV_ORIGINS = [
+  'http://localhost:3000',
   'http://localhost:3001',
   'http://localhost:3002',
   'http://localhost:3003',
+  'http://127.0.0.1:3000',
   'http://127.0.0.1:3001',
   'http://127.0.0.1:3002',
   'http://127.0.0.1:3003',

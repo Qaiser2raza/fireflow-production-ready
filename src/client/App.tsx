@@ -485,7 +485,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         if (errData?.code === 'DEVICE_LIMIT_REACHED') {
           throw new Error('DEVICE_LIMIT_REACHED');
         }
-        throw new Error(errData?.error || 'Invalid credentials');
+        throw new Error(errData?.error || errData?.message || `HTTP ${res.status}: Login failed`);
       }
       const data = await res.json();
 
@@ -1359,6 +1359,23 @@ const AppContent = () => {
     };
   }, [currentUser?.restaurant_id]);
 
+  // Fallback: if a user/browser opens /invite/<token> or /invite?token=<token>
+  // without the hash, normalize to /#/invite?token=<token> so the HashRouter picks it up.
+  useEffect(() => {
+    const path = window.location.pathname;
+    const search = window.location.search;
+    let token: string | null = null;
+    if (path.startsWith('/invite/')) {
+      token = path.slice('/invite/'.length).replace(/\/+$/, '');
+    } else if (path === '/invite' && search) {
+      const m = search.match(/[?&]token=([^&]+)/);
+      if (m) token = m[1];
+    }
+    if (token) {
+      window.location.replace(`${window.location.origin}/#/invite?token=${token}`);
+    }
+  }, []);
+
   // Live clock update
   useEffect(() => {
     const timer = setInterval(() => {
@@ -1407,11 +1424,21 @@ const AppContent = () => {
     if (!currentUser) {
     const existingRestaurantId = localStorage.getItem('restaurant_id');
 
-    // Mission 011 Step 3: Public invite setup route — /invite/:token
-    const inviteMatch = publicRoute.match(/^\/invite\/(.+)$/);
-    if (inviteMatch) {
+    // Mission 011 Step 3: Public invite setup route — /invite?token=<token> or /invite/<token>
+    // Token may come from hash query param or hash path segment.
+    const hash = window.location.hash || '';
+    const inviteTokenFromHash = (() => {
+      const qm = hash.match(/[?#&]token=([^&]+)/);
+      if (qm) return qm[1];
+      const pm = hash.match(/\/invite\/(.+)$/);
+      if (pm) return pm[1];
+      return null;
+    })();
+
+    if (inviteTokenFromHash) {
       return (
         <InviteSetupView
+          token={inviteTokenFromHash}
           onComplete={() => {
             navigate('/login');
           }}

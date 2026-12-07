@@ -36,6 +36,8 @@ type LoginMode = 'credentials' | 'otp' | 'device-pending' | 'pairing-redeem' | '
 export const LoginView: React.FC<LoginViewProps> = ({ onLogin, restaurantName, onCreateNew }) => {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [pin, setPin] = useState('');
+  const [usePin, setUsePin] = useState(false);
   const [deviceFingerprint, setDeviceFingerprint] = useState<string | null>(null);
   const [deviceMeta, setDeviceMeta] = useState<{ deviceName: string; deviceType: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -116,15 +118,19 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLogin, restaurantName, o
 
   const handleSubmit = async (e?: React.FormEvent) => {
     e?.preventDefault();
-    if (isProcessing || !email.trim() || !password) return;
+    if (isProcessing || !email.trim() || !deviceFingerprint) return;
 
     setIsProcessing(true);
     setError(null);
     try {
+      const isPinMode = usePin && pin.length > 0;
+      if (!usePin && !password) return;
       const result = await onLogin({
         email: email.trim(),
-        password,
-        ...(deviceFingerprint ? { device_fingerprint: deviceFingerprint, device_name: deviceMeta?.deviceName || getDeviceName(), deviceType: deviceMeta?.deviceType } : {}),
+        ...(isPinMode ? { pin } : { password }),
+        device_fingerprint: deviceFingerprint,
+        device_name: deviceMeta?.deviceName || getDeviceName(),
+        deviceType: deviceMeta?.deviceType,
       });
 
       if (result && typeof result === 'object' && (result as any).requiresRestaurantSelection) {
@@ -137,7 +143,6 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLogin, restaurantName, o
       // Mission 011 Step 3: OTP required — transition to OTP verification step
       if (result && typeof result === 'object' && (result as any).otpRequired) {
         setMode('otp');
-        setPassword('');
         setIsProcessing(false);
         return;
       }
@@ -542,19 +547,38 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLogin, restaurantName, o
                     autoComplete="email"
                     className={inputClass}
                   />
-                  <input
-                    type="password"
-                    value={password}
-                    onChange={(e) => { setPassword(e.target.value); setError(null); }}
-                    placeholder="Password"
-                    autoComplete="current-password"
-                    className={inputClass}
-                  />
+                  {usePin ? (
+                    <input
+                      type="password"
+                      value={pin}
+                      onChange={(e) => { setPin(e.target.value); setError(null); }}
+                      placeholder="Fast PIN (6 digits)"
+                      autoComplete="current-password"
+                      className={inputClass}
+                      maxLength={6}
+                    />
+                  ) : (
+                    <input
+                      type="password"
+                      value={password}
+                      onChange={(e) => { setPassword(e.target.value); setError(null); }}
+                      placeholder="Password"
+                      autoComplete="current-password"
+                      className={inputClass}
+                    />
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => { setUsePin(!usePin); setError(null); setPassword(''); setPin(''); }}
+                    className="w-full py-2 rounded-xl text-[9px] uppercase font-black tracking-widest text-slate-400 hover:text-gold-400 transition-colors border border-slate-700 hover:border-gold-500/50"
+                  >
+                    {usePin ? 'Use Password' : 'Use Fast PIN'}
+                  </button>
                 </div>
 
                 <button
                   type="submit"
-                  disabled={!email.trim() || !password || isProcessing}
+                  disabled={!email.trim() || !deviceFingerprint || (usePin ? pin.length !== 6 : !password) || isProcessing}
                   className={buttonPrimary}
                 >
                   {isProcessing ? 'Verifying...' : <span className="flex items-center gap-2">Sign In <ArrowRight size={16} /></span>}

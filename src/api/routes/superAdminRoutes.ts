@@ -341,7 +341,7 @@ router.post('/invites', requireRole('SUPER_ADMIN'), async (req, res) => {
         res.status(201).json({
             inviteId: invite.id,
             token,
-            invitePath: `/invite/${token}`,
+            invitePath: `/#/invite?token=${token}`,
             expiresAt: expiresAt.toISOString()
         });
     } catch (err: any) {

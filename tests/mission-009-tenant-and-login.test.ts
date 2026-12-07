@@ -113,18 +113,6 @@ async function main() {
     },
   });
   const saAuth = await prepareStaffAuthFixture(prisma, saStaff.id);
-  await prisma.registered_devices.create({
-    data: {
-      restaurant_id: saRestaurant.id,
-      staff_id: saStaff.id,
-      device_name: 'M009 SA Terminal',
-      device_fingerprint: saAuth.deviceFingerprint,
-      device_external_id: `sa-${ts}-${saAuth.deviceFingerprint}`,
-      is_active: false,
-      device_status: 'PENDING',
-      device_mode: 'SHARED_TERMINAL',
-    },
-  });
   const saLogin = await enrollStaffDevice(`${BASE}/api/auth/login`, saAuth);
   const superTok: string = saLogin.body.tokens.access_token;
 

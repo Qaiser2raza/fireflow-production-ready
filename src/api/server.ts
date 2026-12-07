@@ -889,8 +889,9 @@ app.post('/api/auth/invite/:token/submit', async (req, res) => {
                     restaurant_id: restaurant.id,
                     name: ownerName,
                     role: 'OWNER',
-                    pin: '',
+                    pin: '000000',
                     hashed_pin: passwordHash,
+                    password_hash: passwordHash,
                     email: ownerEmail.toLowerCase().trim(),
                     is_email_verified: false,
                     status: 'active'

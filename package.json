@@ -16,7 +16,7 @@
     "pretest": "node --import tsx tests/_test-db-guard.ts",
     "test:safe": "node --import tsx scripts/run-tests.ts",
     "pretest:safe": "node --import tsx tests/_test-db-guard.ts",
-    "server": "node --import tsx src/api/server.ts",
+    "server": "node --env-file=.env --import tsx src/api/server.ts",
     "watchdog": "node scripts/watchdog.js",
     "server:fresh": "powershell -Command \"$p=(Get-NetTCPConnection -LocalPort 3001 -EA 0).OwningProcess; if($p){Stop-Process -Id $p -Force -EA 0; Start-Sleep 2}\" && npm run server",
     "kill:3001": "powershell -Command \"$p=(Get-NetTCPConnection -LocalPort 3001 -EA 0).OwningProcess; if($p){Stop-Process -Id $p -Force; Write-Host 'Killed port 3001'}else{Write-Host 'Port 3001 is free'}\"",

@@ -622,7 +622,6 @@ export class AuthController {
                   staff_id: staff.id,
                   device_name: device?.name || 'HQ Super Admin Device',
                   device_fingerprint: device.fingerprint,
-                  device_type: undefined,
                   device_mode: 'PERSONAL_DEVICE',
                   user_id: staff.id,
                   device_status: 'ACTIVE',
@@ -740,6 +739,39 @@ export class AuthController {
       });
 
       // Generate Access and Refresh tokens
+      // Super Admin accounts must always have a restaurant_id (HQ) for token generation.
+      // If a SUPER_ADMIN has no restaurant_id, attach them to the HQ restaurant so
+      // refresh_tokens and audit_logs (both non-null FK to restaurants) can be written.
+      if (!staff.restaurant_id && staff.role === 'SUPER_ADMIN') {
+        const hqRestaurant = await this.prisma.restaurants.upsert({
+          where: { slug: 'fireflow-hq' },
+          update: { name: 'Fireflow HQ', is_active: true },
+          create: {
+            name: 'Fireflow HQ',
+            slug: 'fireflow-hq',
+            currency: 'PKR',
+            address: 'System Management',
+            phone: '0000000000',
+            is_active: true,
+            subscription_status: 'ACTIVE',
+            subscription_plan: 'PREMIUM',
+          },
+        });
+        await this.prisma.staff.update({
+          where: { id: staff.id },
+          data: { restaurant_id: hqRestaurant.id },
+        });
+        staff.restaurant_id = hqRestaurant.id;
+      }
+
+      if (!staff.restaurant_id) {
+        res.status(403).json({
+          error: 'Account is not configured with a headquarters restaurant.',
+          code: 'SUPER_ADMIN_NO_HQ',
+        });
+        return;
+      }
+
       const accessToken = this.jwtService.generateAccessToken(
         staff.id,
         staff.restaurant_id,
@@ -793,7 +825,7 @@ export class AuthController {
         }
       });
     } catch (err: any) {
-      console.error('[AUTH_CONTROLLER] login error:', err);
+      console.error('[AUTH LOGIN 500]', err);
       res.status(500).json({ error: 'Login failed' });
     }
   }

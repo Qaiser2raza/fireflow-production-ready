@@ -3,7 +3,7 @@
 // Allows a restaurant owner to complete self-onboarding via an invite link.
 
 import React, { useState, useEffect } from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
+import { useNavigate } from 'react-router-dom';
 import { Shield, AlertCircle, Mail, User, Lock, CheckCircle2, Loader2, ArrowRight } from 'lucide-react';
 import { getDeviceMetadata } from '../../shared/lib/deviceFingerprint';
 
@@ -16,11 +16,29 @@ interface InviteValidation {
 
 interface InviteSetupViewProps {
   onComplete?: () => void;
+  token?: string;
 }
 
-export const InviteSetupView: React.FC<InviteSetupViewProps> = ({ onComplete }) => {
-  const { token } = useParams<{ token: string }>();
+/** Parse invite token from a hash string like "#/invite?token=abc" or "#/invite/abc". */
+function parseTokenFromHash(hash: string): string | null {
+  if (!hash) return null;
+  // Remove leading #
+  const h = hash.replace(/^#\/?/, '');
+  // Try query param: /invite?token=abc or /invite/?token=abc
+  const qm = h.match(/\/invite\/?\?token=([^&]+)/);
+  if (qm) return qm[1];
+  // Try path segment: /invite/abc
+  const pm = h.match(/\/invite\/(.+)$/);
+  if (pm) return pm[1];
+  return null;
+}
+
+export const InviteSetupView: React.FC<InviteSetupViewProps> = ({ onComplete, token: tokenProp }) => {
   const navigate = useNavigate();
+
+  // Resolve token: prop (from App.tsx) > hash query param > hash path segment
+  const hashToken = typeof window !== 'undefined' ? parseTokenFromHash(window.location.hash) : null;
+  const token = tokenProp ?? hashToken;
 
   const [invite, setInvite] = useState<InviteValidation | null>(null);
   const [error, setError] = useState<string | null>(null);

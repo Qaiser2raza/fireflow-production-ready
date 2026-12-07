@@ -37,20 +37,19 @@ async function ensureSuperAdmin() {
   // 2. Hash the password
   const passwordHash = await bcrypt.hash(password, 12);
 
-  // 3. Upsert SUPER_ADMIN staff
+  // 3. Upsert SUPER_ADMIN staff — ensure they are attached to the HQ restaurant
+  //    so refresh_tokens and audit_logs (non-null FK to restaurants) can be written.
   const normalizedEmail = email.toLowerCase().trim();
 
   let admin = await prisma.staff.findFirst({
-    where: {
-      role: 'SUPER_ADMIN',
-      restaurant_id: hqRestaurant.id,
-    },
+    where: { email: normalizedEmail, role: 'SUPER_ADMIN' },
   });
 
   if (admin) {
     await prisma.staff.update({
       where: { id: admin.id },
       data: {
+        restaurant_id: hqRestaurant.id,
         email: normalizedEmail,
         password_hash: passwordHash,
         role: 'SUPER_ADMIN',
@@ -59,7 +58,7 @@ async function ensureSuperAdmin() {
         name: 'SaaS System Admin',
       },
     });
-    console.log('   ✅ Updated existing SUPER_ADMIN staff:', admin.id);
+    console.log('   ✅ Updated existing SUPER_ADMIN staff:', admin.id, '-> HQ restaurant:', hqRestaurant.id);
   } else {
     admin = await prisma.staff.create({
       data: {
@@ -73,7 +72,7 @@ async function ensureSuperAdmin() {
         password_hash: passwordHash,
       },
     });
-    console.log('   ✅ Created new SUPER_ADMIN staff:', admin.id);
+    console.log('   ✅ Created new SUPER_ADMIN staff:', admin.id, 'at HQ restaurant:', hqRestaurant.id);
   }
 
   // 4. Deactivate any leftover *.fixtures.fireflow.invalid SUPER_ADMIN rows
